@@ -2,6 +2,15 @@
 
 A local-first Windows desktop catalog for projects scattered across folders and devices. Organize a logical tree, compare files, and expose a read-only search interface to coding assistants. Chinese UI. Python 3.12, PySide6, SQLite and LangGraph.
 
+## 在软件中配置模型
+
+1. 在「任务对话」或「分析助手」打开「配置模型」。选「＋ 新建配置」，填写配置名。OpenRouter 预设为 https://openrouter.ai/api/v1 和 qwen/qwen3.5-35b-a3b。也可选择 DeepSeek 或本机 HTTP /v1 接口。每份配置可单独设置模型 ID、密钥、最大输出和温度。
+2. 输入对应服务的 API Key，点击「保存并设为默认」。本机可留空。「测试并读取模型」只请求列表，不能证明模型有推理额度。可先不选项目，发送一句简单问候验证对话。
+3. 继续新建其他配置，点「保存配置」。切到「按任务分配」，为通用任务、旧版本归集、失败复核和各分析技能选择模型，再点「保存任务分配」。失败复核默认跟随通用任务，其余未指定项跟随默认。没有默认配置时使用分析助手手填值。
+4. 云端任务在发送前会询问。OpenRouter 可能把内容交给下游推理商。单独指定云端复核会在任务启动前确认是否允许发送目标、失败回执和可用工具名。切换服务前请检查权限和材料。
+
+配置保存在当前用户的 Windows 设置中。密钥单独写入 Windows 凭据管理器，按配置和接口隔离，不随项目档案导出。编辑时留空沿用原密钥，换地址请新建配置。删除配置会清除对应凭据。无需环境变量。手填模式可使用 OPENROUTER_API_KEY 或 DEEPSEEK_API_KEY。通用任务取消原先 15000 字符的 JSON 限制，响应体上限为 8 MiB，仍受模型输出额度和各工具限制。
+
 ## 快速开始
 
 1. 在 Windows 10 或 11 安装 64 位 Python 3.12 和 Python Launcher。将源码放到可写目录。

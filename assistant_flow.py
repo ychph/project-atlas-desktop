@@ -4,6 +4,8 @@ import http.client
 import json
 import os
 import re
+import ssl
+import time
 from typing import TypedDict
 from urllib.parse import urlsplit
 
@@ -11,6 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from archive import rank
 from catalog import APP, Budget, is_history, read, redact
+
+ROUTER_HOST = "openrouter.ai"
+DEEPSEEK_HOST = "api.deepseek.com"
+DEFAULT_MAX_TOKENS = 8192
+MAX_TOKENS_LIMIT = 384000
+RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 SKILLS = {
     "变更复核": "incoming",
@@ -35,58 +43,204 @@ class State(TypedDict, total=False):
 
 
 def endpoint(url):
-    u = urlsplit(url)
-    if (
-        u.scheme != "http"
-        or u.hostname not in ("127.0.0.1", "localhost", "::1")
-        or u.username
-        or u.password
-        or u.path.rstrip("/") != "/v1"
-        or u.query
-        or u.fragment
-    ):
-        raise ValueError("首版仅支持本机 HTTP 地址，路径为 /v1")
-    return "::1" if u.hostname == "::1" else "127.0.0.1", u.port or 80
-
-
-def request(url, path, body=None):
-    host, port = endpoint(url)
-    conn = http.client.HTTPConnection(host, port, timeout=150)
-    headers = {"Content-Type": "application/json"}
-    if port == 1234 and (key := os.getenv("ATLAS_MODEL_KEY")):
-        headers["Authorization"] = "Bearer " + key
     try:
-        conn.request(
-            "POST" if body else "GET",
-            "/v1/" + path,
-            json.dumps(body).encode() if body else None,
-            headers,
+        u = urlsplit(url)
+        port = u.port
+    except ValueError as exc:
+        raise ValueError("模型接口地址无效") from exc
+    if u.username or u.password or u.query or u.fragment:
+        raise ValueError("模型接口地址不能包含凭据、查询参数或片段")
+    path = u.path.rstrip("/")
+    if (
+        u.scheme == "http"
+        and u.hostname in ("127.0.0.1", "localhost", "::1")
+        and path == "/v1"
+    ):
+        host = "::1" if u.hostname == "::1" else "127.0.0.1"
+        return "http", host, port or 80, "/v1"
+    if (
+        u.scheme == "https"
+        and u.hostname == DEEPSEEK_HOST
+        and port in (None, 443)
+        and path in ("", "/v1")
+    ):
+        return "https", DEEPSEEK_HOST, 443, path
+    if (
+        u.scheme == "https"
+        and u.hostname == ROUTER_HOST
+        and port in (None, 443)
+        and path == "/api/v1"
+    ):
+        return "https", ROUTER_HOST, 443, path
+    raise ValueError(
+        "支持本机 HTTP /v1、DeepSeek 官方 HTTPS 或 https://openrouter.ai/api/v1"
+    )
+
+
+def is_cloud(url):
+    try:
+        return endpoint(url)[0] == "https"
+    except ValueError:
+        return False
+
+
+def max_tokens():
+    raw = os.getenv("ATLAS_MODEL_MAX_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_MAX_TOKENS
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError("ATLAS_MODEL_MAX_TOKENS 必须是整数") from exc
+    if not 1 <= value <= MAX_TOKENS_LIMIT:
+        raise ValueError(f"ATLAS_MODEL_MAX_TOKENS 限 1–{MAX_TOKENS_LIMIT}")
+    return value
+
+
+def error_message(raw):
+    text = ""
+    try:
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            detail = payload.get("error")
+            if isinstance(detail, dict):
+                text = str(detail.get("message") or "")
+            elif isinstance(detail, str):
+                text = detail
+            if not text:
+                text = str(payload.get("message") or "")
+    except (TypeError, ValueError, UnicodeDecodeError):
+        if isinstance(raw, bytes):
+            text = raw.decode("utf-8", "replace")
+    return redact(text).strip()[:220]
+
+
+def retry_delay(response, attempt):
+    value = None
+    if response is not None:
+        try:
+            value = response.getheader("Retry-After")
+        except (AttributeError, ValueError):
+            value = None
+    if value:
+        try:
+            return min(max(float(value), 0.0), 10.0)
+        except ValueError:
+            pass
+    return float(2**attempt)
+
+
+def request(url, path, body=None, *, key=None):
+    scheme, host, port, prefix = endpoint(url)
+    cloud = scheme == "https"
+    if key is None:
+        # Legacy keys are local only.
+        if host == ROUTER_HOST:
+            key = os.getenv("OPENROUTER_API_KEY", "")
+        elif host == DEEPSEEK_HOST:
+            key = os.getenv("DEEPSEEK_API_KEY", "")
+        else:
+            key = (
+                os.getenv("ATLAS_LOCAL_KEY", "")
+                if os.getenv("ATLAS_MODEL_URL", "").rstrip("/") == url.rstrip("/")
+                else ""
+            )
+            if not key and host == "127.0.0.1" and port == 1234:
+                key = os.getenv("ATLAS_MODEL_KEY", "")
+    key = key.strip()
+    if key and (not key.isascii() or not key.isprintable() or " " in key):
+        raise ValueError("密钥包含不支持的字符")
+    if cloud and not key:
+        raise ValueError(
+            "请在模型管理中保存密钥，或设置 "
+            + ("OPENROUTER_API_KEY" if host == ROUTER_HOST else "DEEPSEEK_API_KEY")
         )
-        res = conn.getresponse()
-        if res.status != 200:
-            raise ValueError(f"模型端点 HTTP {res.status}，请检查地址和模型")
-        return json.loads(res.read(1024 * 1024))
-    except (OSError, http.client.HTTPException) as ex:
-        raise ValueError("未连接到本机模型，请检查端口或服务状态") from ex
-    finally:
-        conn.close()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    route = prefix.rstrip("/") + "/" + path.lstrip("/")
+    attempts = 3 if cloud else 1
+    for attempt in range(attempts):
+        conn = None
+        try:
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=150, context=ssl.create_default_context()
+                )
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=150)
+            conn.request(
+                "POST" if body is not None else "GET",
+                route,
+                json.dumps(body, ensure_ascii=False).encode("utf-8")
+                if body is not None
+                else None,
+                headers,
+            )
+            res = conn.getresponse()
+            raw = res.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise ValueError("模型响应超过 8 MiB，请分段请求")
+            if res.status == 200:
+                try:
+                    return json.loads(raw)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise ValueError("模型端点返回了无效 JSON") from exc
+            if res.status in RETRY_STATUSES and attempt + 1 < attempts:
+                time.sleep(retry_delay(res, attempt))
+                continue
+            hints = {
+                401: "鉴权失败，请检查当前配置的 API Key",
+                402: "账户余额不足",
+                429: "请求过于频繁或额度受限",
+            }
+            message = f"模型端点 HTTP {res.status}"
+            if hint := hints.get(res.status):
+                message += "：" + hint
+            elif detail := error_message(
+                raw.replace(key.encode(), b"[hidden]") if key else raw
+            ):
+                message += "：" + detail
+            elif not cloud:
+                message += "，请检查地址和模型"
+            raise ValueError(message)
+        except (OSError, http.client.HTTPException) as ex:
+            if cloud:
+                raise ValueError(
+                    "未连接到云端 API，请检查网络、DNS、代理或证书"
+                ) from ex
+            raise ValueError("未连接到本机模型，请检查端口或服务状态") from ex
+        finally:
+            if conn is not None:
+                conn.close()
+    raise ValueError("模型请求失败")
 
 
-def models(url):
-    return [str(d["id"]) for d in request(url, "models")["data"][:100]]
+def models(url, **options):
+    payload = request(url, "models", **options)
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ValueError("模型列表格式无效")
+    return [
+        str(item["id"])
+        for item in payload["data"][:5000]
+        if isinstance(item, dict) and "id" in item
+    ]
 
 
-def adapter(url, model):
-    if not model.strip():
+def adapter(url, model, *, key=None, tokens=None, temperature=0.1):
+    if not isinstance(model, str) or not model.strip():
         raise ValueError("请先填写模型 ID 或读取列表")
-    endpoint(url)
+    _, host, _, _ = endpoint(url)
+    model = model.strip()
+    cloud = host == DEEPSEEK_HOST
+    token_limit = tokens or max_tokens()
 
     def infer(system, prompt):
-        extra = (
-            {"chat_template_kwargs": {"enable_thinking": False}}
-            if "qwen" in model.lower()
-            else {}
-        )
+        extra = {}
+        if cloud:
+            extra["thinking"] = {"type": "disabled"}
+        elif host != ROUTER_HOST and "qwen" in model.lower():
+            extra["chat_template_kwargs"] = {"enable_thinking": False}
         data = request(
             url,
             "chat/completions",
@@ -96,15 +250,35 @@ def adapter(url, model):
                     {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
                 ],
-                "temperature": 0.1,
-                "max_tokens": 1600,
+                "temperature": temperature,
+                "max_tokens": token_limit,
                 **extra,
             },
+            **({"key": key} if key is not None else {}),
         )
-        s = data["choices"][0]["message"]["content"]
+        try:
+            choice = data["choices"][0]
+            if not isinstance(choice, dict):
+                raise TypeError
+            finish = choice.get("finish_reason")
+            if finish == "length":
+                raise ValueError(
+                    "模型输出达到 max_tokens 上限而被截断，请提高配置中的最大输出或 ATLAS_MODEL_MAX_TOKENS 后重试"
+                )
+            if finish == "content_filter":
+                raise ValueError("模型输出被服务端内容策略拦截")
+            message = choice.get("message")
+            s = message.get("content") if isinstance(message, dict) else None
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError("模型响应格式缺少正文") from exc
         if not isinstance(s, str) or not s.strip():
+            reasoning = (
+                message.get("reasoning_content") if isinstance(message, dict) else None
+            )
+            if isinstance(reasoning, str) and reasoning.strip():
+                raise ValueError("只收到推理内容，请关闭模型的思考模式")
             raise ValueError("模型没有输出正文，请检查推理设置")
-        answer = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL).strip()[:5000]
+        answer = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL).strip()
         if not answer:
             raise ValueError("只收到推理内容，请调整模型的思考模式")
         return answer

@@ -45,6 +45,7 @@ import assistant_flow as ai
 import atlas_summary as summaries
 import everything
 import harness
+import model_profiles as mp
 import task_agent
 import task_chat
 import task_history
@@ -483,21 +484,66 @@ class Window(QMainWindow):
             for d, n, amount, status, stamp in rows
         ]
 
+    def model_for(self, task):
+        return mp.resolve(
+            self.preferences, task, self.url.text(), self.model.currentText()
+        )
+
     def task_model_settings(self):
-        d = QDialog(self)
-        d.setWindowTitle("任务模型 · 与分析助手共用")
-        form = QVBoxLayout(d)
-        url = field("本机接口")
-        url.setText(self.url.text())
-        model = field("模型 ID")
-        model.setText(self.model.currentText())
-        form.addWidget(url)
-        form.addWidget(model)
-        form.addWidget(row(btn("取消", d.reject), btn("使用模型", d.accept, "primary")))
-        d.resize(510, 150)
-        if d.exec() == QDialog.Accepted:
-            self.url.setText(url.text().strip())
-            self.model.setEditText(model.text().strip())
+        task = "旧版本归集" if self.task_mode.currentIndex() else "通用任务"
+        if self.stack.currentIndex() != self.task_chat_page:
+            task = self.skill.currentText()
+        try:
+            mp.Manager(self, task).exec()
+        except ValueError as exc:
+            QMessageBox.warning(self, "模型管理", str(exc))
+        self.refresh_model_hint()
+
+    def refresh_model_hint(self, *_):
+        for label_widget, task in [
+            (
+                self.model_hint,
+                "旧版本归集" if self.task_mode.currentIndex() else "通用任务",
+            ),
+            (self.analysis_hint, self.skill.currentText()),
+        ]:
+            try:
+                p = self.model_for(task)
+                text = (
+                    ("已分配" if "id" in p else "手填")
+                    + " · "
+                    + (p["model"] or "尚未选择模型")
+                    + " · "
+                    + p["url"]
+                )
+            except ValueError as exc:
+                text = str(exc)
+            label_widget.setText(text)
+            label_widget.setToolTip(text)
+
+    def confirm_model_send(self, purpose, url=None):
+        url = url or self.url.text()
+        if ai.is_cloud(url):
+            service = (
+                "OpenRouter 云端 API"
+                if ai.endpoint(url)[1] == ai.ROUTER_HOST
+                else "DeepSeek 云端 API"
+            )
+        else:
+            return True
+        return (
+            QMessageBox.question(
+                self,
+                service,
+                purpose
+                + "将发送至 "
+                + service
+                + "。请确认内容不含敏感信息，是否继续？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            == QMessageBox.Yes
+        )
 
     def __init__(self, preferences=None):
         super().__init__()
@@ -586,6 +632,14 @@ class Window(QMainWindow):
             if preferences is not None
             else QSettings("ProjectAtlas", "Layout")
         )
+        for signal in (
+            self.task_mode.currentIndexChanged,
+            self.skill.currentTextChanged,
+            self.url.textChanged,
+            self.model.currentTextChanged,
+        ):
+            signal.connect(self.refresh_model_hint)
+        self.refresh_model_hint()
         for name, pane in self.panes.items():
             pane.initialize(self.preferences.value(name))
         header = self.preferences.value("columns")
@@ -908,6 +962,11 @@ class Window(QMainWindow):
                 btn("读取列表", self.get_models),
             )
         )
+        self.analysis_hint = label("", "hint")
+        self.analysis_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        a.addWidget(
+            row((self.analysis_hint, 1), btn("配置模型", self.task_model_settings))
+        )
         self.skill = QComboBox()
         self.skill.addItems(ai.SKILLS)
         self.consent = QCheckBox("本次允许查阅相关会话")
@@ -1029,20 +1088,11 @@ class Window(QMainWindow):
         model_hint = label("", "hint")
         model_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
-        def update_hint(*_):
-            model_hint.setText(
-                (self.model.currentText() or "尚未选择模型") + "  ·  " + self.url.text()
-            )
-            model_hint.setToolTip(model_hint.text())
-
-        self.url.textChanged.connect(update_hint)
-        self.model.currentTextChanged.connect(update_hint)
-        update_hint()
+        self.model_hint = model_hint
         layout.addWidget(
             row(
                 (model_hint, 1),
                 btn("配置模型", self.task_model_settings),
-                btn("读取列表", self.get_models),
                 btn("新对话", self.clear_task),
             )
         )
@@ -1211,7 +1261,10 @@ class Window(QMainWindow):
             )
             return
         try:
-            invoke = ai.adapter(self.url.text(), self.model.currentText())
+            primary = self.model_for("通用任务" if general else "旧版本归集")
+            review = self.model_for("失败复核") if general else primary
+            invoke = mp.adapter(primary)
+            reviewer = mp.adapter(review) if review != primary else None
         except ValueError as exc:
             self.task_transcript.appendPlainText(
                 "请在「分析助手」配置模型：" + str(exc)
@@ -1219,7 +1272,16 @@ class Window(QMainWindow):
             return
         allow = general or self.task_allow.isChecked()
         read_ok, index_ok = self.task_read.isChecked(), self.task_index.isChecked()
-        scope = (source, dest, general, self.url.text(), self.model.currentText())
+        scope = (source, dest, general, primary, review)
+        if not self.confirm_model_send(
+            "本轮请求、近期对话及授权范围内的工具结果（" + primary["model"] + "）",
+            primary["url"],
+        ):
+            return
+        if reviewer and not self.confirm_model_send(
+            "若触发失败复核，目标和失败记录（" + review["model"] + "）", review["url"]
+        ):
+            return
         if self.task_scope != scope:
             self.task_history = []
             self.task_scope = scope
@@ -1373,6 +1435,7 @@ class Window(QMainWindow):
                     allow,
                     invoke,
                     progress,
+                    reviewer=reviewer,
                     turns=turns,
                     readable=read_ok,
                     projects=project_names,
@@ -2883,6 +2946,16 @@ class Window(QMainWindow):
                 "当前范围没有待复核的变更。首次扫描仅建立基线，复核后未变化的文件不会再次提交。"
             )
             return
+        try:
+            primary = self.model_for(self.skill.currentText())
+            invoke = mp.adapter(primary)
+        except ValueError as exc:
+            self.answer.setPlainText(str(exc))
+            return
+        if not self.confirm_model_send(
+            "本次候选摘要、选中片段和问题（" + primary["model"] + "）", primary["url"]
+        ):
+            return
         consent = self.consent.isChecked()
         self.consent.setChecked(False)
         k = self.skill.currentText()
@@ -2916,8 +2989,7 @@ class Window(QMainWindow):
             consent,
             self.focus_path,
         )
-        url = self.url.text()
-        model = self.model.currentText()
+        url, model = primary["url"], primary["model"]
 
         def ready(t):
             self.answer.setPlainText(
@@ -2950,7 +3022,7 @@ class Window(QMainWindow):
             "分析",
             lambda p: ai.run(
                 *args,
-                ai.adapter(url, model),
+                invoke,
                 p,
                 self.checks.get((self.g, self.include.isChecked()), ""),
                 budget,
