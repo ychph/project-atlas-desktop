@@ -1,0 +1,13 @@
+[
+  {
+    "name": "本机",
+    "os": "windows",
+    "root": "C:\\Projects"
+  },
+  {
+    "name": "Linux 实验机",
+    "os": "linux",
+    "root": "/home/your-user/projects",
+    "ssh": "lab-alias"
+  }
+]

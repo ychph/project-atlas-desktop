@@ -1,0 +1,5 @@
+PySide6-Essentials>=6.8,<6.10
+pydantic>=2.10,<3
+langgraph>=1,<2
+zstandard>=0.23,<0.26
+pypdf>=5,<8

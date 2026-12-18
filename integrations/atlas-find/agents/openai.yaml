@@ -1,0 +1,4 @@
+interface:
+  display_name: "Project Atlas 项目与文件定位"
+  short_description: "通过本机项目索引定位历史项目、不同版本和文件，并核验真实路径"
+  default_prompt: "用 $atlas-find 帮我找之前的项目和相关文件，区分主目录和副本。"

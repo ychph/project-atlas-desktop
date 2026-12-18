@@ -1,0 +1,50 @@
+# Project Atlas · 项目图谱
+
+A local-first Windows desktop catalog for projects scattered across folders and devices. Organize a logical tree, compare files, and expose a read-only search interface to coding assistants. Chinese UI. Python 3.12, PySide6, SQLite and LangGraph.
+
+## 快速开始
+
+1. 在 Windows 10 或 11 安装 64 位 Python 3.12 和 Python Launcher。将源码放到可写目录。
+2. 双击 `setup.cmd` 安装依赖，然后双击 `start.cmd`。也可使用下方 PowerShell 命令。
+3. 打开「工作区」，选择一个小型目录，点击「开始扫描」。所有预设来源默认关闭。扫描结果会自动保存，重启后可以继续浏览。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -B -X utf8 main.py
+```
+
+## 日常使用
+
+- **项目树** · 拖动项目并确认新上级。逻辑归类不会移动磁盘文件。选择「拆出子目录」可单独管理嵌套项目。
+- **文件地图** · 通过目录、类型或项目查看分块。扫描按路径、大小和修改时间复用摘录。改动未改变大小和时间时可能漏检。无需 Everything。
+- **跨设备文件** · 将 `devices.example.json` 复制为 `devices.json`，只保留有权访问的目录。远端使用已配置的 SSH 别名，手动刷新时发送 Python 扫描程序。可设置 family 字段归组。离线查询使用缓存。
+- **分析助手** · 可选本机兼容 OpenAI 的接口，默认 http://127.0.0.1:1234/v1 。环境变量为 ATLAS_MODEL_URL、ATLAS_MODEL。ATLAS_MODEL_KEY 仅发往本机端口 1234。端口转发可能将材料送往另一台机器。
+- **任务对话** · 可在没有选定项目时问答。选择实体目录后助手可以直接改名、移动、写入、打包、隔离文件。范围包含物理子目录。操作即时生效，请先在副本上试用，避免将不可信文件交给具备写权限的模型。
+
+## 本地数据和恢复
+
+工作目录包含未加密的索引、文件路径、短摘录和报告。选择会话来源还会保存会话线索。不要公开运行后的完整目录。建议单独备份 archives、各 SQLite 数据库和恢复目录。
+
+「变更与回退」分别记录项目关系和任务文件变更。原件可能保存在 .atlas-recovery 中。确认基线将锁定更早的操作。手动实体整理与旧版本归集有各自的恢复记录。发生版本冲突时停止并检查记录。回退不能代替独立备份。
+
+## Codex 与 MCP
+
+先完成一次本地扫描。可从项目目录执行以下命令注册可选的 stdio 服务。桌面应用无需常驻。
+
+```powershell
+codex mcp add atlas -- (Resolve-Path .\.venv\Scripts\python.exe).Path -B -X utf8 (Resolve-Path .\atlas_cli.py).Path mcp
+.\atlas-query.cmd projects
+.\atlas-query.cmd search README.md
+```
+
+将 integrations/atlas-find 复制到用户目录的 .agents/skills 下可启用检索提示。工具包括 projects、overview、search、verify、relations 和 search_devices。索引变更后下次调用刷新缓存。verify 仅检查索引中的本机文件元数据。MCP 不执行改动，查询结果可能被客户端发给模型。
+
+## Development
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest -q
+.\.venv\Scripts\python.exe -B benchmark.py
+```
+
+The benchmark uses temporary fixtures and reports median milliseconds for an 800-file rescan and a synthetic 20,000-entry catalog. MCP measurements use a warm catalog. The commit case measures a no-change save. Results depend on local hardware, antivirus and filesystem cache.

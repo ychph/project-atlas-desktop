@@ -1,0 +1,84 @@
+* {font-family:"Microsoft YaHei UI";font-size:13px;color:#1C3441}
+QMainWindow,QDialog,QMessageBox {background:#F4F6F8}
+QFrame#rail{background:#112A34;border-radius:0}
+QFrame#panel, QFrame#stat {background:white;border:1px solid #E1E7EB;border-radius:12px}
+QLabel#brand{font-size:27px;font-weight:700;color:#F1FFFC}
+QLabel#sub{color:#91AFB8;font-size:12px}
+QLabel#hero{font-size:23px;font-weight:700}
+QLabel#figure{font-size:21px;font-weight:700}
+QLabel#hint{color:#56717F;font-size:12px}
+QLabel#tag{background:#DBF3EA;color:#126953;padding:5px 11px;border-radius:10px;font-weight:600}
+QPushButton{background:#fff;border:1px solid #D4DEE4;border-radius:7px;padding:8px 13px;font-weight:500}
+QPushButton:hover{background:#E9F6F4;border-color:#5EACA0}
+QPushButton:disabled{color:#90A1A9;background:#EDF2F4}
+QPushButton#primary{background:#087568;border:none;color:white;padding:10px 17px;font-weight:600}
+QPushButton#primary:hover{background:#096357}
+QPushButton#primary:disabled{background:#739F99}
+QPushButton#side{background:#203E49;border:1px solid #33535F;color:#DFEFF1;text-align:left;padding:10px}
+QPushButton#side:hover{background:#2D535E}
+QLineEdit,QComboBox,QPlainTextEdit,QListWidget,QTableWidget{border:1px solid #D8E2E6;border-radius:7px;background:white;padding:6px;selection-background-color:#C9EDE6;selection-color:#134B44}
+QLineEdit#dark{background:#1C3944;border:1px solid #36545F;color:white;padding:9px}
+QListWidget#projects{background:transparent;border:0;padding:0;outline:none}
+QListWidget#projects::item{border-radius:7px;padding:10px 6px;color:#D1DFE4;margin:2px 0}
+QListWidget#projects::item:selected{color:#FFFFFF;background:#17685E}
+QListWidget#projects::item:hover{background:#29515B}
+QTabWidget::pane{background:white;border:1px solid #E1E7EB;border-radius:9px}
+QTabBar::tab{padding:11px 14px;color:#5B7280;border-bottom:3px solid transparent;font-weight:600}
+QTabBar::tab:selected{color:#006F62;border-bottom:3px solid #0E8F80}
+QHeaderView::section{background:#F4F7F8;padding:7px;border:none;color:#47616F;text-align:left}
+QTableWidget{gridline-color:#E8EEF2;alternate-background-color:#F7FAFB}
+QProgressBar{height:5px;border:0;background:#DCE7E9;border-radius:2px}
+QProgressBar::chunk{background:#20A58B}
+QToolTip{color:#193B47;background:#FAFEFF;border:1px solid #DBE4E8;padding:6px}
+
+QTreeWidget#projects{background:transparent;color:#d4eaef;border:none;outline:none;selection-background-color:#186a60;selection-color:white}
+QTreeWidget#projects::item{height:32px;padding-left:3px;border-radius:5px;color:#d4eaef}
+QTreeWidget#projects::item:selected{background:#166a60;color:white}
+QTreeWidget#projects::item:hover{background:#254957}
+
+QTreeWidget#projects QScrollBar:vertical{background:#112A34;width:7px}
+QTreeWidget#projects QScrollBar::handle:vertical{background:#446674;min-height:24px;border-radius:3px}
+QTreeWidget#projects QScrollBar::add-line:vertical,QTreeWidget#projects QScrollBar::sub-line:vertical{height:0}
+QTreeWidget#projects QScrollBar::add-page:vertical,QTreeWidget#projects QScrollBar::sub-page:vertical{background:none}
+QSpinBox{padding:7px;background:white;border:1px solid #d2dde3;border-radius:6px;min-width:78px}
+QDialog QListWidget::item{padding:9px;border-bottom:1px solid #e4edef}
+
+QSplitter::handle {background:#D7E3E6;border-radius:3px}
+QSplitter::handle:horizontal {margin:2px 2px}
+QSplitter::handle:vertical {margin:2px 2px}
+QSplitter::handle:hover, QSplitter::handle:pressed {background:#149886}
+QPushButton#layout {padding:4px 10px;color:#276658;font-size:12px}
+QPushButton#layout:hover {background:#DBF3EA}
+
+QWidget#physicalPage {background:#f5f7fa; color:#173241}
+QLabel#physicalTitle {font-size:25px; font-weight:700; color:#183747}
+QLabel#physicalEyebrow {font-size:11px; font-weight:700; color:#16695d}
+QLabel#physicalSub {color:#536c78; font-size:12px}
+QFrame#physicalHeader, QFrame#physicalPane {background:#ffffff; border:1px solid #dbe6eb; border-radius:12px}
+QFrame#physicalChip {background:#ffffff; border:1px solid #dbe6eb; border-radius:10px}
+QLabel#physicalChipName {font-size:11px; color:#486270}
+QLabel#physicalChipNumber {font-size:22px; font-weight:700; color:#274b5a}
+QLabel#physicalChipNumber[tone="warn"] {color:#8a4b0b}
+QLabel#physicalChipNumber[tone="danger"] {color:#9e3734}
+QLabel#physicalChipNumber[tone="ok"] {color:#166d5a}
+QLabel#physicalPanelTitle {font-size:16px; font-weight:700; color:#244655}
+QLabel#physicalSelected {font-size:19px; font-weight:700; color:#193b4a}
+QLabel#physicalBadge {background:#edf2f5; color:#3d5865; border-radius:8px; padding:3px 8px; font-size:11px; font-weight:700}
+QLabel#physicalBadge[tone="warn"] {background:#fff1d5; color:#794400}
+QLabel#physicalBadge[tone="danger"] {background:#fae8e7; color:#852d2c}
+QLabel#physicalBadge[tone="ok"] {background:#e0f2ec; color:#175f50}
+QFrame#physicalBefore {background:#f4f7fa; border:1px solid #e0e8ee; border-radius:8px}
+QFrame#physicalAfter {background:#edf8f4; border:1px solid #cde5dc; border-radius:8px}
+QLabel#physicalFileName {font-size:14px; font-weight:700; color:#234d5a}
+QLabel#physicalImpact {background:#f2f6f8; color:#325261; border-radius:7px; padding:8px}
+QTreeWidget#physicalTree {border:0; background:#fff; outline:none; alternate-background-color:#f7fafb; selection-background-color:#d7eee7; selection-color:#183f3b; padding:0}
+QTreeWidget#physicalTree::item {height:28px; padding:2px}
+QTreeWidget#physicalTree::item:selected {background:#d7eee7;color:#183f3b}
+QTreeWidget#physicalTree::item:hover:!selected {background:#edf4f5}
+QScrollArea#physicalScroll {background:#ffffff;border:0}
+QWidget#physicalScrollBody {background:#ffffff}
+QToolButton#physicalDisclosure {color:#12685f; border:1px solid #d3e3e4; border-radius:7px; background:#fff; padding:5px 9px; text-align:left}
+QToolButton#physicalDisclosure:hover {background:#ecf6f2}
+QPushButton#physicalPrimary {background:#126c60;color:#fff;border:1px solid #126c60;border-radius:7px;padding:7px 11px}
+QPushButton#physicalPrimary:hover {background:#0d5349}
+QPushButton#physicalPrimary:disabled {background:#e4eceb;color:#54736d;border-color:#e4eceb}
