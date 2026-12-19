@@ -42,10 +42,15 @@ from PySide6.QtWidgets import (
 )
 
 import assistant_flow as ai
+import batch_ui
+import recycle_ui
+import review_ui
+from run_output_view import partition as partition_run_outputs
+import model_profiles as mp
 import atlas_summary as summaries
 import everything
 import harness
-import model_profiles as mp
+import shared_env
 import task_agent
 import task_chat
 import task_history
@@ -65,6 +70,8 @@ from catalog import (
     size,
 )
 from device_index import DeviceIndex, organize_snapshots
+import hierarchy
+import hierarchy_review
 from hierarchy import descendants, forest, options, ordered
 from organization import Organization, read_json_file, scope_id
 from physical_ui import PhysicalPage
@@ -325,7 +332,91 @@ class TaskInput(QPlainTextEdit):
 
 
 class Window(QMainWindow):
-    def history_dialog(self):
+    def open_review(self, category=""):
+        dialog = review_ui.ReviewDialog(self, category)
+        if dialog.exec() == QDialog.Accepted and dialog.target:
+            self.review_route(*dialog.target)
+
+    def open_task_review(self):
+        active = {1: "任务文件", 2: "批量整理", recycle_ui.MODE: "回收站"}
+        self.open_review(active.get(self.task_mode.currentIndex(), ""))
+
+    def review_route(self, route, record=None):
+        if self.job:
+            self.status.setText("另一个任务尚未结束")
+            return
+        locked = self.dirty or self.snapshot
+        if route == "approve":
+            if locked:
+                self.status.setText("请先返回已保存的工作索引")
+                return
+            self.show_task_chat()
+            self.task_tabs.setCurrentIndex(0)
+            self.task_mode.setCurrentIndex(recycle_ui.MODE)
+            recycle_ui.approve(self, record)
+            return
+        if locked and route in ("hierarchy", "hierarchy_list"):
+            self.status.setText("请先返回已保存的工作索引")
+            return
+        if route == "hierarchy_list":
+            self.pending()
+        elif route == "hierarchy" and record:
+            if record.ref in self.groups:
+                self.pending(focus=record.ref)
+            else:
+                self.status.setText("该项目不在当前索引中")
+        elif route in ("native_history", "history"):
+            self.history_dialog(focus=record.ref if record else "")
+        elif route == "physical" and record:
+            if locked:
+                self.status.setText("请先返回已保存的工作索引")
+                return
+            self.show_physical()
+            page = self.physical
+            page.refresh_scopes()
+            selected = page.scope_combo.findData(record.scope)
+            if selected <= 0 or not record.ref.isdigit():
+                self.status.setText("找不到该原始实体工作区或记录")
+                return
+            page.scope_combo.setCurrentIndex(selected)
+            page.choose_existing_scope()
+            page.find.clear()
+            page.filter.setCurrentIndex(2)
+            page.reload(focus=int(record.ref))
+        elif route in ("batch", "recycle"):
+            if locked:
+                self.status.setText("请先返回已保存的工作索引")
+                return
+            self.show_task_chat()
+            self.task_tabs.setCurrentIndex(0)
+            self.task_mode.setCurrentIndex(2 if route == "batch" else recycle_ui.MODE)
+            if record and review_ui.batch_can_open_restore(record):
+                (batch_ui.restore if route == "batch" else recycle_ui.restore)(
+                    self, batch_id=record.ref
+                )
+        elif route == "device":
+            self.show_devices()
+        elif route == "manifest":
+            if locked:
+                self.status.setText("请先返回已保存的工作索引")
+                return
+            self.show_task_chat()
+            self.task_tabs.setCurrentIndex(0)
+            if self.task_mode.currentIndex() not in (0, 1):
+                self.task_mode.setCurrentIndex(0)
+                self.task_transcript.appendPlainText(
+                    "\n如需旧版本归集的任务清单，请切到「旧版本归集」模式，再从审核入口打开。"
+                )
+            elif self.task_project.currentData() and (
+                self.task_mode.currentIndex() == 1 or self.task_destination.text()
+            ):
+                self.restore_task_chat()
+            else:
+                self.task_transcript.appendPlainText(
+                    "\n选择旧任务对应的源项目与需要的目标目录，再从审核入口打开原任务清单。"
+                )
+
+    def history_dialog(self, focus=""):
         d = QDialog(self)
         d.setWindowTitle("变更记录与回退")
         d.resize(820, 520)
@@ -368,23 +459,59 @@ class Window(QMainWindow):
                     except Exception:
                         lines.append(path.name + " · 记录校验失败")
                         continue
-                    state = (
-                        "已回退"
-                        if path.with_suffix(".undone").exists()
-                        else "已确认"
-                        if locked
-                        else "已执行"
-                        if path.with_suffix(".done").exists()
-                        else "需核对"
-                    )
+                    if path.with_suffix(".undone").exists():
+                        state = "已回退"
+                    elif path.with_suffix(".aborted").exists():
+                        state = "已中止"
+                    elif not path.with_suffix(".done").exists():
+                        state = "需核对"
+                    elif locked:
+                        state = "已确认"
+                    else:
+                        state = "已执行"
+                    marker = "▶ " if current and path == current else ""
                     stamp = time.strftime(
                         "%Y-%m-%d %H:%M:%S",
                         time.localtime(int(path.stem.split("-")[0]) / 1e9),
                     )
                     lines.append(
-                        f"{stamp} · {state} · {item['kind']}\n{item['old']} → {item['new']}"
+                        f"{marker}{stamp} · {state} · {item['kind']}\n{item['old']} → {item['new']}"
                     )
+            expected = (
+                ("logical:" + str(current))
+                if logical
+                else ("task:" + current.name)
+                if current
+                else ""
+            )
+            same_ref = (
+                not focus
+                or focus == expected
+                or (expected.startswith("task:") and focus == "file:" + expected[5:])
+            )
+            if focus and not same_ref:
+                current = None
+            preview_text = (
+                "当前没有可回退或确认的未确认项"
+                if same_ref
+                else "当前所选记录不是该账本的最新待确认项；不执行其他记录。"
+            )
+            if current:
+                if logical:
+                    preview_text = f"当前待处理：逻辑变更 #{current}"
+                else:
+                    try:
+                        cur = task_agent.read(current)
+                        preview_text = (
+                            f"当前待处理：{cur['kind']} · {cur['old']} → {cur['new']}"
+                        )
+                    except Exception:
+                        preview_text = f"记录 {current.name} 校验失败；不能操作。"
+                        current = None
+            preview_label = label(preview_text, "hint")
+            preview_label.setWordWrap(True)
             l.addWidget(viewer("\n".join(lines) or "暂无记录"), 1)
+            l.addWidget(preview_label)
 
             def resolve(accept, logical=logical, current=current):
                 if not current:
@@ -395,6 +522,19 @@ class Window(QMainWindow):
                         d,
                         "更新回退基线",
                         "此前的未确认操作将锁定，不能再通过回退按钮撤销。继续？",
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No,
+                    )
+                    != QMessageBox.Yes
+                ):
+                    return
+                if (
+                    focus
+                    and not accept
+                    and QMessageBox.question(
+                        d,
+                        "回退所选记录",
+                        "只尝试回退刚核对的记录；遇到冲突会保留现场。继续？",
                         QMessageBox.Yes | QMessageBox.No,
                         QMessageBox.No,
                     )
@@ -424,51 +564,88 @@ class Window(QMainWindow):
                 )
             l.addWidget(
                 row(
-                    label("确认将锁定本类此前未确认的操作，备份仍保留。", "hint"),
+                    label(
+                        "确认当前基线将不可逆锁定本类此前未确认的回退记录（备份文件仍保留）。",
+                        "hint",
+                    ),
                     None,
                     back,
                     accept,
                 )
             )
+        if focus.startswith("logical:"):
+            tabs.setCurrentIndex(1)
         d.exec()
 
     def organize_task(self, a, files):
-        from hierarchy import options
+        from organization_policy import agent_link, agent_parent
 
-        cat = Workspace().load()
-        if not cat or self.storage.version != self.task_version:
+        ws = Workspace()
+        cat = ws.load()
+        if (
+            not cat
+            or ws.version != self.task_version
+            or self.storage.version != self.task_version
+        ):
             raise ValueError("索引已变化")
         groups = cat.groups()
-        parents = forest(groups, cat.parents)
         source = str(files.source)
         if source not in groups:
             raise ValueError("未知项目")
         action = a.get("action")
         target = a.get("target")
-        if action == "parent" and target in options(parents, source):
-            cat.parents[source] = target
+        if action == "environment" and set(a) == {"tool", "action", "id", "reason"}:
+            reason = a["reason"]
+            if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 180:
+                raise ValueError("请简述环境标记依据")
+            directory = files.get(a["id"])
+            if (
+                not directory.is_relative_to(files.source)
+                or directory == files.source
+                or not directory.is_dir()
+            ):
+                raise ValueError("只可建议标记所选项目内的子目录")
+            shared_env.mark(cat, directory, reason.strip(), suggest=True)
+            self.storage.commit(cat)
+            self.task_version = self.storage.version
+            return dict(
+                before=files.label(directory),
+                after="环境标记建议已提交，请到共享环境确认，项目树未改变",
+            )
+        if action == "parent" and set(a) == {"tool", "action", "target"}:
+            changed = agent_parent(cat, source, target, groups)
         elif action in ("link", "relate"):
-            path = str(files.get(a.get("id")))
-            if path not in {e.path for e in cat.project_files()}:
+            required = {
+                "tool",
+                "action",
+                "id",
+                "target" if action == "link" else "other",
+            }
+            if set(a) != required:
+                raise ValueError("无效关系参数")
+            path = str(files.get(a["id"]))
+            indexed = {e.path for e in cat.project_files()}
+            if path not in indexed:
                 raise ValueError("需先扫描文件")
-            if action == "link" and target in groups:
-                cat.links[path] = target
-            elif action == "relate":
-                target = str(files.get(a.get("other")))
-                if path == target or target not in {
-                    e.path for e in cat.project_files()
-                }:
-                    raise ValueError("关联目标无效")
-                cat.relations[path] = sorted(
-                    set(cat.relations.get(path, [])) | {target}
-                )
+            if action == "link":
+                changed = agent_link(cat, path, target, groups)
             else:
-                raise ValueError("未知目标")
+                target = str(files.get(a["other"]))
+                if path == target or target not in indexed:
+                    raise ValueError("关联目标无效")
+                previous = cat.relations.get(path, [])
+                changed = target not in previous
+                if changed:
+                    cat.relations[path] = sorted(set(previous) | {target})
         else:
             raise ValueError("无效关系")
-        self.storage.commit(cat)
-        self.task_version = self.storage.version
-        return dict(before=action, after=str(target or "顶层"))
+        if changed:
+            self.storage.commit(cat)
+            self.task_version = self.storage.version
+        return dict(
+            before=action,
+            after=str(target or "顶层") if changed else "与当前决定相同，未写入",
+        )
 
     def clear_task(self):
         self.task_history = []
@@ -490,7 +667,9 @@ class Window(QMainWindow):
         )
 
     def task_model_settings(self):
-        task = "旧版本归集" if self.task_mode.currentIndex() else "通用任务"
+        task = ("通用任务", "旧版本归集", "批量整理", "回收站")[
+            self.task_mode.currentIndex()
+        ]
         if self.stack.currentIndex() != self.task_chat_page:
             task = self.skill.currentText()
         try:
@@ -503,7 +682,9 @@ class Window(QMainWindow):
         for label_widget, task in [
             (
                 self.model_hint,
-                "旧版本归集" if self.task_mode.currentIndex() else "通用任务",
+                ("通用任务", "旧版本归集", "批量整理", "回收站")[
+                    self.task_mode.currentIndex()
+                ],
             ),
             (self.analysis_hint, self.skill.currentText()),
         ]:
@@ -524,11 +705,13 @@ class Window(QMainWindow):
     def confirm_model_send(self, purpose, url=None):
         url = url or self.url.text()
         if ai.is_cloud(url):
-            service = (
-                "OpenRouter 云端 API"
-                if ai.endpoint(url)[1] == ai.ROUTER_HOST
-                else "DeepSeek 云端 API"
-            )
+            service = {
+                ai.ROUTER_HOST: "OpenRouter",
+                ai.GLM_HOST: "智谱 GLM",
+                ai.DEEPSEEK_HOST: "DeepSeek",
+            }[ai.endpoint(url)[1]] + " 云端 API"
+        elif url.rstrip("/").endswith((":18364/v1", ":18038/v1")):
+            service = "转发的模型服务"
         else:
             return True
         return (
@@ -547,7 +730,8 @@ class Window(QMainWindow):
 
     def __init__(self, preferences=None):
         super().__init__()
-        self.setWindowTitle("项目图谱  ·  0.9")
+        self.setWindowTitle("项目图谱  ·  0.9.0")
+
         self.resize(1230, 810)
         self.setMinimumSize(1000, 650)
         screen = QApplication.primaryScreen().availableGeometry()
@@ -558,6 +742,8 @@ class Window(QMainWindow):
         self.node_by_key = {}
         self.parents = {}
         self.recommendations = {}
+        self.hierarchy_reasons = {}
+        self.hierarchy_suggestions = {}
         self.groups = {}
         self.summaries = {}
         self.summary_stamp = None
@@ -576,7 +762,7 @@ class Window(QMainWindow):
         rail.setMinimumWidth(222)
         self.shell.addWidget(rail)
         r.addWidget(label("项目图谱", "brand"))
-        r.addWidget(label("文件地图  /  只读审阅     0.9", "sub"))
+        r.addWidget(label("文件地图  /  只读审阅     0.9.0", "sub"))
         r.addSpacing(12)
         r.addWidget(btn("  ⌂     工作区与来源", self.home, "side"))
         r.addWidget(btn("  跨设备文件", self.show_devices, "side"))
@@ -607,7 +793,7 @@ class Window(QMainWindow):
         r.addWidget(self.projects, 1)
         self.projects.itemClicked.connect(self.select)
         self.projects.itemActivated.connect(self.select)
-        self.pending_btn = btn("  待处理     ·    —", self.pending, "side")
+        self.pending_btn = btn("  审核与回退", self.open_review, "side")
         r.addWidget(self.pending_btn)
         r.addWidget(btn("  任务设置", self.settings, "side"))
         r.addWidget(btn("  ＋    导出独立快照", self.persist, "side"))
@@ -631,6 +817,18 @@ class Window(QMainWindow):
             preferences
             if preferences is not None
             else QSettings("ProjectAtlas", "Layout")
+        )
+        try:
+            limit = int(
+                self.preferences.value("task_call_limit", harness.DEFAULT_CALLS)
+            )
+        except (TypeError, ValueError):
+            limit = harness.DEFAULT_CALLS
+        self.task_budget.setValue(
+            limit if 2 <= limit <= harness.MAX_CALLS else harness.DEFAULT_CALLS
+        )
+        self.task_budget.valueChanged.connect(
+            lambda n: self.preferences.setValue("task_call_limit", n)
         )
         for signal in (
             self.task_mode.currentIndexChanged,
@@ -679,8 +877,7 @@ class Window(QMainWindow):
         try:
             current = self.storage.load()
             if current is not None:
-                self.install(current, False)
-                self.home()
+                self.install(current, False, show_home=True)
         except Exception:
             self.status.setText("未能恢复工作索引，原索引未被替换")
 
@@ -693,6 +890,23 @@ class Window(QMainWindow):
         self.update_project_counts()
         if hasattr(self, "filtered"):
             self.update_page_count()
+        if hasattr(self, "physical"):
+            self.physical.set_simple_mode(enabled)
+        if hasattr(self, "history") and self.history.count():
+            for i in range(self.history.count()):
+                item = self.history.item(i)
+                path = item.data(Qt.UserRole)
+                if path:
+                    p = Path(path)
+                    try:
+                        text = (
+                            p.parent.name
+                            if enabled
+                            else p.parent.name + "    ·    " + size(p.stat().st_size)
+                        )
+                    except OSError:
+                        text = p.parent.name
+                    item.setText(text)
         if save:
             self.preferences.setValue("simple_mode", enabled)
             self.preferences.sync()
@@ -701,8 +915,9 @@ class Window(QMainWindow):
 
     def update_project_counts(self):
         simple = self.simple.isChecked()
-        self.pending_btn.setText(
-            "  待处理" if simple else f"  待处理     ·    {len(self.pending_keys)}"
+        self.pending_btn.setText("  审核与回退")
+        self.pending_btn.setToolTip(
+            f"统一审核入口 · {len(self.pending_keys)} 组层级待复核"
         )
         self.project_count.setText(
             "项目树" if simple else f"项目树     /     {len(self.groups)} 组"
@@ -764,6 +979,7 @@ class Window(QMainWindow):
             row(
                 label("项目目录"),
                 None,
+                btn("共享环境", lambda: shared_env.manage(self)),
                 btn("移出列表", self.remove_root),
                 btn("＋ 添加目录", self.add_root),
             )
@@ -852,10 +1068,17 @@ class Window(QMainWindow):
         o = tab("概览")
         self.over = viewer()
         o.addWidget(self.over, 1)
+        self.output_dir = None
+        self.output_open = False
+        self.core_files = []
+        self.output_files = []
+        self.output_overview = btn("打开运行产物", self.open_output_from_overview)
+        self.output_overview.hide()
         o.addWidget(
             row(
                 label("摘录来自原文，未经过模型改写", "hint"),
                 None,
+                self.output_overview,
                 btn("编辑项目备注", self.note),
             )
         )
@@ -876,13 +1099,15 @@ class Window(QMainWindow):
                 self.kind,
                 btn("筛选", self.table),
                 btn("查正文", self.contents),
-                *(
-                    [btn("Everything", self.lookup)]
-                    if (APP / "Everything64.dll").is_file()
-                    else []
-                ),
+                btn("Everything", self.lookup),
             )
         )
+        self.output_caption = label("", "hint")
+        self.output_caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.output_toggle = btn("进入运行产物", self.toggle_run_output)
+        self.output_strip = row((self.output_caption, 1), self.output_toggle)
+        self.output_strip.hide()
+        f.addWidget(self.output_strip)
         self.map = Blocks()
         self.map.changed.connect(self.breadcrumb)
         self.map.listing.connect(self.show_rows)
@@ -1018,8 +1243,16 @@ class Window(QMainWindow):
         self.device_view = QComboBox()
         self.device_view.addItems(["按服务器查看", "按相似项目查看"])
         self.device_view.currentIndexChanged.connect(self.reload_device_scope)
+        self.device_limit = 300
+        self._device_typing = False
+        self.device_delay = QTimer(self)
+        self.device_delay.setSingleShot(True)
+        self.device_delay.setInterval(300)
+        self.device_delay.timeout.connect(self.display_devices)
         self.device_filter = field("输入项目名或文件名")
-        self.device_filter.textChanged.connect(self.display_devices)
+        self.device_filter.textEdited.connect(self._device_filter_edited)
+        self.device_filter.textChanged.connect(self._device_filter_changed)
+        self.device_filter.returnPressed.connect(self.display_devices)
         l.addWidget(
             row(
                 self.device_view,
@@ -1058,11 +1291,14 @@ class Window(QMainWindow):
         split.setStretchFactor(1, 3)
         split.setSizes([265, 650])
         l.addWidget(split, 2)
+        self.device_more = btn("加载更多", self.load_more_devices)
+        self.device_more.setVisible(False)
         l.addWidget(
             row(
                 btn("审核组织方案…", self.review_organization),
                 btn("撤销刚应用的归类…", self.undo_organization),
                 None,
+                self.device_more,
                 btn("复制选中文件路径", self.copy_device_path),
             )
         )
@@ -1082,12 +1318,14 @@ class Window(QMainWindow):
         self.task_history = []
         self.task_scope = None
         self.task_budget = QSpinBox()
-        self.task_budget.setRange(2, 16)
-        self.task_budget.setValue(16)
+        self.task_budget.setRange(2, harness.MAX_CALLS)
+        self.task_budget.setValue(harness.DEFAULT_CALLS)
+        self.task_budget.setToolTip(
+            f"每轮最多调用模型 2–{harness.MAX_CALLS} 次，含独立复核。提前完成即停止。"
+        )
         self.task_budget.setSuffix(" 次")
         model_hint = label("", "hint")
         model_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-
         self.model_hint = model_hint
         layout.addWidget(
             row(
@@ -1097,7 +1335,14 @@ class Window(QMainWindow):
             )
         )
         self.task_mode = QComboBox()
-        self.task_mode.addItems(["通用任务", "旧版本归集 · 隔离与恢复"])
+        self.task_mode.addItems(
+            [
+                "通用任务",
+                "旧版本归集 · 隔离与恢复",
+                "批量整理 · 预览与回退",
+                "回收站 · 旧目录",
+            ]
+        )
         self.task_guide = label("", "hint")
         self.task_guide.setWordWrap(True)
         layout.addWidget(row(self.task_mode, (self.task_guide, 1)))
@@ -1117,7 +1362,15 @@ class Window(QMainWindow):
         self.task_prompt.setMaximumHeight(92)
         self.task_prompt.setMinimumHeight(56)
         self.task_read = QCheckBox("读正文片段")
-        self.task_index = QCheckBox("项目关系与设备索引")
+        self.task_index = QCheckBox("查询项目与设备索引")
+        self.task_organize = QCheckBox("调整未锁定的项目关系")
+        self.task_organize.setToolTip(
+            "本轮允许查询项目名称并调整所选项目未锁定的逻辑关系、提交环境标记建议，不查询设备，不移动文件。"
+        )
+        self.task_quarantine = QCheckBox("允许隔离原件（可恢复）")
+        self.task_quarantine.setToolTip(
+            "仅限本次、所选本机项目内普通文件。移入同盘恢复区；不是永久删除，也不防磁盘损坏。"
+        )
         self.task_transcript = viewer(
             "直接输入问题、写作要求或任务目标。选项目后可检索和比对文件。\n本轮权限按次授予。模型会收到问题、同范围近期对话和工具结果。"
         )
@@ -1128,15 +1381,18 @@ class Window(QMainWindow):
                 self.task_destination.setText(p)
 
         self.task_run_btn = btn("发送并执行", self.run_task_chat, "primary")
-        self.task_restore_btn = btn("从任务记录恢复隔离…", self.restore_task_chat)
-        layout.addWidget(row(label("源项目", "hint"), (self.task_project, 1)))
-        layout.addWidget(
-            row(
-                label("目标目录", "hint"),
-                (self.task_destination, 1),
-                btn("选择…", choose_destination),
-            )
+        self.task_review_btn = btn("审核与回退", self.open_task_review)
+        self.task_old_restore_btn = btn(
+            "打开旧任务清单…", lambda: self.review_route("manifest")
         )
+        self.task_source_label = label("源项目", "hint")
+        layout.addWidget(row(self.task_source_label, (self.task_project, 1)))
+        self.task_target_row = row(
+            label("目标目录", "hint"),
+            (self.task_destination, 1),
+            btn("选择…", choose_destination),
+        )
+        layout.addWidget(self.task_target_row)
         self.task_reset_dest = btn("清除目标", self.task_destination.clear)
         layout.addWidget(
             row(
@@ -1147,12 +1403,83 @@ class Window(QMainWindow):
                 self.task_reset_dest,
             )
         )
+        layout.addWidget(row(self.task_organize, self.task_quarantine, None))
+        self.task_batch_options, batch_layout = box(pad=0, gap=5)
+        self.task_batch_scope = field("选择覆盖待整理项目的本机范围")
+        self.task_batch_scope.setReadOnly(True)
+
+        def choose_scope():
+            p = QFileDialog.getExistingDirectory(
+                self, "选择整理范围（不要选 Project Atlas 自身的上级目录）"
+            )
+            if p:
+                self.task_batch_scope.setText(p)
+
+        batch_layout.addWidget(
+            row(
+                label("整理范围", "hint"),
+                (self.task_batch_scope, 1),
+                btn("选择…", choose_scope),
+            )
+        )
+        self.task_batch_move = QCheckBox("允许通过可移植性检查的实验包同盘移动")
+        self.task_batch_apply = btn(
+            "授权并执行预览", lambda: batch_ui.apply(self), "primary"
+        )
+        self.task_batch_apply.setEnabled(False)
+        self.batch_pending = None
+        self.task_batch_scope.textChanged.connect(lambda: batch_ui.reset(self))
+        self.task_batch_move.toggled.connect(lambda: batch_ui.reset(self))
+        self.task_batch_recover = btn("同步中断记录…", lambda: batch_ui.recover(self))
+        self.task_batch_recover.setToolTip(
+            "核对已有签名账本并补齐索引或回执，不发起新的文件移动或回退。"
+        )
+        batch_layout.addWidget(
+            row(
+                self.task_batch_move,
+                None,
+                self.task_batch_recover,
+                self.task_batch_apply,
+            )
+        )
+        layout.addWidget(self.task_batch_options)
+        self.task_recycle_options, recycle_layout = box(pad=0, gap=5)
+        self.task_recycle_scope = field("选择包含主项目和旧目录的本机范围")
+        self.task_recycle_scope.setReadOnly(True)
+        self.task_recycle_scope.textChanged.connect(lambda: recycle_ui.reset(self))
+        self.task_prompt.textChanged.connect(lambda: recycle_ui.reset(self))
+        self.task_recycle_apply = btn(
+            "查看待批准方案", lambda: recycle_ui.open_queue(self), "primary"
+        )
+        self.task_recycle_recover = btn(
+            "同步中断记录…", lambda: recycle_ui.recover(self)
+        )
+        from recycle_paths import DEFAULT_VAULT
+
+        self.task_recycle_target = label(f"回收站：{DEFAULT_VAULT}", "hint")
+        self.task_recycle_target.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        recycle_layout.addWidget(
+            row(
+                label("整理范围", "hint"),
+                (self.task_recycle_scope, 1),
+                btn("选择", lambda: recycle_ui.choose_scope(self)),
+            )
+        )
+        recycle_layout.addWidget(
+            row(
+                (self.task_recycle_target, 1),
+                btn("本地检查", lambda: recycle_ui.propose(self, local=True)),
+                self.task_recycle_recover,
+                self.task_recycle_apply,
+            )
+        )
+        layout.addWidget(self.task_recycle_options)
         layout.addWidget(self.task_transcript, 1)
         layout.addWidget(row((self.task_prompt, 1), self.task_run_btn))
         layout.addWidget(
             row(
-                btn("变更与回退", self.history_dialog),
-                self.task_restore_btn,
+                self.task_review_btn,
+                self.task_old_restore_btn,
                 None,
                 label("通用调用上限", "hint"),
                 self.task_budget,
@@ -1165,33 +1492,74 @@ class Window(QMainWindow):
         self.change_task_mode()
 
     def reset_task_grants(self, *_):
+        batch_ui.reset(self)
+        recycle_ui.reset(self)
         self.task_pending = None
         self.task_allow.setChecked(False)
         self.task_read.setChecked(False)
         self.task_index.setChecked(False)
+        self.task_organize.setChecked(False)
+        self.task_quarantine.setChecked(False)
+        has_scope = self.task_mode.currentIndex() == 0 and bool(
+            self.task_project.currentData()
+        )
+        self.task_organize.setEnabled(has_scope)
+        self.task_quarantine.setEnabled(has_scope)
 
     def change_task_mode(self, *_):
         self.reset_task_grants()
-        general = self.task_mode.currentIndex() == 0
+        mode = self.task_mode.currentIndex()
+        general = mode == 0
+        batch_mode = mode == 2
+        recycle_mode = mode == recycle_ui.MODE
+        self.task_recycle_options.setVisible(recycle_mode)
+        self.task_old_restore_btn.setVisible(mode in (0, 1))
+        self.task_target_row.setVisible(not recycle_mode)
+        self.task_reset_dest.setVisible(not recycle_mode)
+        self.task_batch_options.setVisible(batch_mode)
+        self.task_read.setVisible(not (batch_mode or recycle_mode))
+        self.task_index.setVisible(not (batch_mode or recycle_mode))
+        self.task_source_label.setText(
+            "主项目" if (batch_mode or recycle_mode) else "源项目"
+        )
+        self.task_destination.setPlaceholderText(
+            "选择整理范围外的本机归档目录"
+            if batch_mode
+            else "选一个已存在的目标目录，与源项目互不包含"
+        )
+        self.task_run_btn.setText("生成整理预览" if batch_mode else "发送并执行")
         for widget in (self.task_budget, self.task_index, self.task_read):
             widget.setEnabled(general)
+        self.task_organize.setVisible(general)
+        self.task_quarantine.setVisible(general)
         self.task_guide.setText(
-            "问答和写作可不选项目。操作立即生效，删除保留原件，可从变更记录回退。"
+            "可直接问答或拟稿。选项目后才可改文件；磁盘操作立即生效，隔离须单独授权。"
             if general
             else "仅处理一级版本目录和版本 ZIP。校验后方可隔离，入包原件保留。"
         )
-        self.task_allow.setVisible(not general)
-        self.task_allow.setText(
-            "即时操作" if general else "允许隔离明显简陋的旧版本（同盘、可按批恢复）"
-        )
-        self.task_restore_btn.setText(
-            "旧版移动记录…" if general else "从任务记录恢复隔离…"
-        )
+        if batch_mode:
+            self.task_guide.setText(
+                "查找旧版本、实验包与独立子项目。先预览，再授权一次。仅支持本机同盘搬动；不执行脚本。"
+            )
+        self.task_allow.setVisible(mode == 1)
         self.task_prompt.setPlaceholderText(
             "输入任务，可多行。例如：阅读 README 并整理一份入门指南"
             if general
             else "例如：把旧版归集成 ZIP，简陋的原型先隔离"
         )
+        if batch_mode:
+            self.task_prompt.setPlaceholderText(
+                "例如：归档旧版，归并独特实验，把独立子项目升为顶层。"
+            )
+
+        if recycle_mode:
+            self.task_run_btn.setText("生成回收站预览")
+            self.task_guide.setText(
+                "选主项目和共同上级目录。可直接本地检查，或输入要求让模型分析。批准前不会移动。"
+            )
+            self.task_prompt.setPlaceholderText(
+                "例如：查看是否有已被新版替代、无依赖的旧目录可移入回收站。"
+            )
 
     def show_task_chat(self):
         previous = (
@@ -1211,7 +1579,7 @@ class Window(QMainWindow):
         self.stack.setCurrentIndex(self.task_chat_page)
         self.task_tabs.setCurrentIndex(0)
 
-    def task_chat_job(self, title, fn, finished):
+    def task_chat_job(self, title, fn, finished, on_finish=None):
         def run(progress):
             try:
                 return (True, fn(progress))
@@ -1219,6 +1587,8 @@ class Window(QMainWindow):
                 return (False, str(exc)[:260])
 
         def show(result):
+            if on_finish:
+                on_finish()
             if result[0]:
                 finished(result[1])
             else:
@@ -1232,11 +1602,19 @@ class Window(QMainWindow):
         self.task(title, run, show, can_cancel=False)
 
     def run_task_chat(self):
+        if self.task_mode.currentIndex() == recycle_ui.MODE:
+            return recycle_ui.propose(self)
+        if self.task_mode.currentIndex() == 2:
+            return batch_ui.propose(self)
         source = self.task_project.currentData()
         dest = self.task_destination.text()
         prompt = self.task_prompt.text().strip()
         general = self.task_mode.currentIndex() == 0
-        private = self.cat.private_dirs() if self.cat else []
+        private = (
+            self.cat.private_dirs() + list(self.cat.environment_paths())
+            if self.cat
+            else []
+        )
         if any(
             Path(raw).is_relative_to(folder)
             for raw in (source, dest)
@@ -1247,11 +1625,18 @@ class Window(QMainWindow):
             and source
             and any(folder.is_relative_to(source) for folder in private)
         ):
-            self.task_transcript.appendPlainText("请选择不含私有会话记录的任务目录。")
+            self.task_transcript.appendPlainText("请避开私有会话与共享环境目录。")
             return
         if general and not prompt:
             self.task_transcript.appendPlainText("请先输入任务。")
             return
+        if (
+            general
+            and source
+            and not dest
+            and (family := recycle_ui.cleanup_family(prompt))
+        ):
+            return recycle_ui.family_preview(self, source, prompt, family)
         if general and dest and not source:
             self.task_transcript.appendPlainText("选择目标目录时还需指定本机源项目。")
             return
@@ -1272,6 +1657,8 @@ class Window(QMainWindow):
             return
         allow = general or self.task_allow.isChecked()
         read_ok, index_ok = self.task_read.isChecked(), self.task_index.isChecked()
+        organize_ok = general and self.task_organize.isChecked()
+        quarantine_ok = general and self.task_quarantine.isChecked() and bool(source)
         scope = (source, dest, general, primary, review)
         if not self.confirm_model_send(
             "本轮请求、近期对话及授权范围内的工具结果（" + primary["model"] + "）",
@@ -1288,7 +1675,8 @@ class Window(QMainWindow):
         turns = [
             item["turn"]
             for item in self.task_history
-            if (read_ok or not item["read"]) and (index_ok or not item["index"])
+            if (read_ok or not item["read"])
+            and (index_ok or organize_ok or not item["index"])
         ]
         budget = self.task_budget.value()
         combined = prompt
@@ -1305,27 +1693,65 @@ class Window(QMainWindow):
         self.reset_task_grants()
         if general:
             self.task_version = self.storage.version
-            project_names = [k for k in self.groups] if index_ok else None
+            initial_version = self.storage.version
+            index_entries = (
+                tuple(self.cat.items) if index_ok and self.cat and source else None
+            )
+            project_names = (
+                [k for k in self.groups] if index_ok or organize_ok else None
+            )
             organize = (
                 self.organize_task
-                if index_ok and self.cat and not self.snapshot and not self.dirty
+                if organize_ok
+                and source
+                and self.cat
+                and not self.snapshot
+                and not self.dirty
                 else None
             )
+            if not allow:
+                perm_note = "本轮不移动或改名"
+            elif not source:
+                perm_note = "本轮仅对话或查询索引，不改动文件"
+            elif not dest:
+                perm_note = "本轮允许在项目内新建文稿、改名（未选目标，不能移动或打包）"
+            else:
+                perm_note = "本轮允许在项目内新建文稿、改名，并向选定目标同盘移动或打包"
+            if source:
+                if read_ok:
+                    perm_note += "；完整读取的文稿可编辑"
+                perm_note += (
+                    "；已授权同盘隔离，可从变更记录恢复"
+                    if quarantine_ok
+                    else "；不允许隔离"
+                )
+            if organize_ok:
+                perm_note += (
+                    "；允许调整未锁定关系" if organize else "；索引状态不可写，关系只读"
+                )
             self.task_transcript.appendPlainText(
-                f"\n你：{prompt}\n项目：{source or '未选'}  ·  目标：{dest or '未选（只读）'}\n"
-                + ("本轮文件变更即时生效" if allow else "本轮不移动或改名")
+                f"\n你：{prompt}\n项目：{source or '未选'}  ·  目标：{dest or '未选（不跨目录）'}\n"
+                + perm_note
             )
 
+            def sync_committed():
+                if self.storage.version != initial_version:
+                    reloaded = self.storage.load()
+                    if reloaded is not None:
+                        self.install(reloaded, False)
+                        if source in self.node_by_key:
+                            self.select(self.node_by_key[source])
+                        self.show_task_chat()
+
             def report(r):
-                if any(r["tool"] == "organize" and r["ok"] for r in r["receipts"]):
-                    self.install(self.storage.load(), False)
-                    if source in self.node_by_key:
-                        self.select(self.node_by_key[source])
-                    self.show_task_chat()
                 lines = []
                 for i, receipt in enumerate(r["receipts"], 1):
                     kind = receipt["tool"]
                     title = {
+                        "list_dir": "浏览目录",
+                        "tree": "目录树",
+                        "stat": "属性",
+                        "index_search": "索引搜索",
                         "organize": "关系调整",
                         "write": "写作",
                         "edit": "编辑",
@@ -1362,13 +1788,33 @@ class Window(QMainWindow):
                         )
                     elif kind in ("projects", "devices"):
                         lines.append(prefix + "\n" + "\n".join(receipt["matches"]))
-                    elif kind == "search":
+                    elif kind == "stat":
+                        size = (
+                            ""
+                            if receipt["bytes"] is None
+                            else f" · {receipt['bytes']} 字节"
+                        )
+                        lines.append(
+                            prefix
+                            + receipt["path"]
+                            + size
+                            + " · "
+                            + receipt["modified"]
+                        )
+                    elif kind in ("search", "tree", "list_dir", "index_search"):
+                        if receipt.get("next") is not None:
+                            lines.append(f"下一页偏移 {receipt['next']}")
+                        if receipt.get("partial"):
+                            lines.append(
+                                "递归搜索达到上限，仅显示已检查部分。查项目请使用一级目录搜索。"
+                            )
                         lines.append(
                             prefix
                             + f"匹配 {receipt['total']} 项，保护或跳过 {receipt['skipped']} 项"
                         )
                         lines.extend(
-                            f"    #{x['id']}  {x['path']}" for x in receipt["items"]
+                            f"    #{x['id']}  {'目录' if x['kind'] == 'dir' else '文件'}  {x['path']}"
+                            for x in receipt["items"]
                         )
                     elif kind == "compare":
                         lines.append(
@@ -1416,7 +1862,7 @@ class Window(QMainWindow):
                                 "assistant": r["message"][:1200],
                             },
                             read=read_ok,
-                            index=index_ok,
+                            index=index_ok or organize_ok,
                         )
                     )
                     self.task_history = self.task_history[-4:]
@@ -1438,13 +1884,16 @@ class Window(QMainWindow):
                     reviewer=reviewer,
                     turns=turns,
                     readable=read_ok,
+                    allow_quarantine=quarantine_ok,
                     projects=project_names,
+                    index_entries=index_entries,
                     devices=self.task_devices if index_ok else None,
                     organize=organize,
                     budget=budget,
                     private=private,
                 ),
                 report,
+                on_finish=sync_committed,
             )
             return
         self.task_transcript.appendPlainText(
@@ -1486,6 +1935,10 @@ class Window(QMainWindow):
         )
 
     def restore_task_chat(self):
+        if self.task_mode.currentIndex() == recycle_ui.MODE:
+            return recycle_ui.restore(self)
+        if self.task_mode.currentIndex() == 2:
+            return batch_ui.restore(self)
         source = self.task_project.currentData()
         if not source:
             self.task_transcript.appendPlainText("恢复前请选择原来的源项目。")
@@ -1651,7 +2104,25 @@ class Window(QMainWindow):
         except (ValueError, OSError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "未撤销归类", str(exc)[:180])
 
-    def display_devices(self, *_):
+    def _device_filter_edited(self, *_):
+        self._device_typing = True
+
+    def _device_filter_changed(self, *_):
+        if self._device_typing:
+            self._device_typing = False
+            self.device_delay.start()
+        else:
+            self.device_delay.stop()
+            self.display_devices()
+
+    def load_more_devices(self):
+        self.device_limit += 300
+        self.display_devices(reset_limit=False)
+
+    def display_devices(self, *_, reset_limit=True):
+        self.device_delay.stop()
+        if reset_limit:
+            self.device_limit = 300
         self.device_table.clearContents()
         self.device_table.setRowCount(0)
         try:
@@ -1659,16 +2130,24 @@ class Window(QMainWindow):
             scope = self.device_scope(devices)
             snapshots = self.device_index.snapshots(scope)
             records = self.device_index.search(
-                scope, self.device_filter.text(), snapshots=snapshots
+                scope,
+                self.device_filter.text(),
+                limit=self.device_limit + 1,
+                snapshots=snapshots,
             )
         except (ValueError, OSError, sqlite3.Error) as exc:
+            self.device_more.setVisible(False)
             self.device_hint.setText("无法读取跨设备配置或索引：" + str(exc)[:130])
             return
         if not devices:
+            self.device_more.setVisible(False)
             self.device_hint.setText(
                 "尚未配置设备。将 devices.example.json 复制为 devices.json 后填写要扫描的目录。"
             )
             return
+        has_more = len(records) > self.device_limit
+        records = records[: self.device_limit]
+        self.device_more.setVisible(has_more)
         summary = (
             f"{d.name}：{status}" + (f" · {date(stamp)}" if stamp is not None else "")
             for d, status, stamp, _ in snapshots
@@ -1681,7 +2160,7 @@ class Window(QMainWindow):
         self.device_hint.setText(
             (note + "\n" if note else "")
             + "  |  ".join(summary)
-            + (" · 仅展示前 300 项" if len(records) == 300 else "")
+            + (f" · 当前展示前 {len(records)} 项，可继续加载" if has_more else "")
         )
         self.device_table.setRowCount(len(records))
         for i, (device, name, amount, status, _) in enumerate(records):
@@ -1802,10 +2281,14 @@ class Window(QMainWindow):
     def home(self):
         self.stack.setCurrentIndex(0)
         self.history.clear()
+        simple = hasattr(self, "simple") and self.simple.isChecked()
         for p in sorted(STORE.glob("*/catalog.sqlite"), reverse=True)[:100]:
-            self.history.addItem(
-                choice(p.parent.name + "    ·    " + size(p.stat().st_size), str(p))
+            caption = (
+                p.parent.name
+                if simple
+                else p.parent.name + "    ·    " + size(p.stat().st_size)
             )
+            self.history.addItem(choice(caption, str(p)))
         if not self.history.count():
             self.history.addItem("暂无独立快照。工作索引会自动保存，无需另行导出。")
         self.history.setCurrentRow(0)
@@ -1973,7 +2456,7 @@ class Window(QMainWindow):
             lambda c: self.install(c, True),
         )
 
-    def install(self, c, fresh):
+    def install(self, c, fresh, show_home=False):
         if fresh:
             self.snapshot = False
         self.g = ""
@@ -1999,7 +2482,13 @@ class Window(QMainWindow):
                 self.node_by_key,
                 key=lambda k: (self.node_by_key[k].childCount(), len(self.groups[k])),
             )
-            self.select(self.node_by_key[first])
+            if show_home:
+                # Preserve the default task project without rendering its file grid.
+                self.g = first
+                self.projects.setCurrentItem(self.node_by_key[first])
+                self.home()
+            else:
+                self.select(self.node_by_key[first])
         else:
             self.home()
         self.status.setText(
@@ -2044,13 +2533,26 @@ class Window(QMainWindow):
     def projects_for(self, g):
         return descendants(self.parents, g)
 
+    def hierarchy_status(self, key):
+        if key in self.hierarchy_reasons:
+            return "待复核"
+        return "已锁定" if self.cat and key in self.cat.parents else "自动归属"
+
+    def refresh_hierarchy(self):
+        self.parents = forest(self.groups, self.cat.parents if self.cat else {})
+        self.projects.parents = self.parents
+        self.hierarchy_reasons, self.hierarchy_suggestions = hierarchy.assess(
+            self.parents, self.cat.parents if self.cat else {}, self.recommendations
+        )
+        self.pending_keys = list(self.hierarchy_reasons)
+        self.update_project_counts()
+        if self.g in self.parents:
+            self.category_button.setText(self.hierarchy_status(self.g) + " · 调整")
+
     def list_projects(self):
         self.projects.clear()
         self.node_by_key = {}
-        self.parents = forest(self.groups, self.cat.parents if self.cat else {})
-        self.projects.parents = self.parents
-        self.pending_keys = [g for g in self.groups if g not in self.cat.parents]
-        self.update_project_counts()
+        self.refresh_hierarchy()
         q = self.filter.text().strip().casefold()
         visible = set()
         for key in self.groups:
@@ -2074,7 +2576,13 @@ class Window(QMainWindow):
                 self.project_caption(g)
                 + "\n"
                 + g
-                + ("\n暂定层级 · 待处理" if g in self.pending_keys else "\n已确认"),
+                + "\n"
+                + self.hierarchy_status(g)
+                + (
+                    "\n" + self.hierarchy_reasons[g]
+                    if g in self.hierarchy_reasons
+                    else ""
+                ),
             )
             item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
             item.setToolTip(1, "包含子项目的文件总数")
@@ -2104,9 +2612,14 @@ class Window(QMainWindow):
         scope = self.projects_for(self.g) if self.include.isChecked() else [self.g]
         self.active_scope = set(scope)
         self.items = sorted((e for k in scope for e in self.groups[k]), key=rank)
-        self.category_button.setText(
-            "待处理 · 归类" if self.g in self.pending_keys else "已确认 · 调整"
+        self.output_dir, self.core_files, self.output_files = partition_run_outputs(
+            APP, self.g, self.items
         )
+        self.output_open = False
+        self.output_overview.setVisible(bool(self.output_files))
+        self.output_strip.setVisible(bool(self.output_files))
+        self.search.setPlaceholderText("搜索文件名、路径或摘要")
+        self.category_button.setText(self.hierarchy_status(self.g) + " · 调整")
         self.show_summary_heading()
         parent = self.parents[self.g]
         self.location.setText(
@@ -2124,10 +2637,13 @@ class Window(QMainWindow):
             ],
         ):
             w.setText(str(v))
-        self.over.setPlainText(overview(self.g, self.items, self.cat))
+        self.refresh_project_overview()
         self.delay.stop()
         self.search.clear()
+        # Changing the filter also triggers table(); rebuild only once per selection.
+        blocked = self.kind.blockSignals(True)
         self.kind.setCurrentIndex(0)
+        self.kind.blockSignals(blocked)
         self.table()
         self.report.setPlainText(
             self.cat.reports.get(self.g, "尚无体检或模型记录。点击右上角运行项目体检。")
@@ -2198,19 +2714,74 @@ class Window(QMainWindow):
         if ok:
             self.cat.notes[self.g] = t
             self.autosave()
-            self.over.setPlainText(overview(self.g, self.items, self.cat))
+            self.refresh_project_overview()
+
+    def refresh_project_overview(self):
+        text = overview(
+            self.g, self.core_files if self.output_dir else self.items, self.cat
+        )
+        if self.output_dir:
+            text += (
+                f"\n\n## 运行产物（{len(self.output_files):,} 项）"
+                "\n概览优先展示项目资料。运行产物默认折叠，可进入文件地图查看和搜索。"
+            )
+        self.over.setPlainText(text)
+
+    def open_output_from_overview(self):
+        if self.output_dir:
+            self.tabs.setCurrentIndex(1)
+            self.output_open = True
+            self.table()
+
+    def toggle_run_output(self):
+        if self.output_dir:
+            self.output_open = not self.output_open
+            self.table()
 
     def table(self):
         if not self.g:
             return
         q = self.search.text().lower()
         k = self.kind.currentText()
-        self.filtered = [
-            e
-            for e in self.items
-            if (k == "全部" or k == e.kind or (k == "待复核" and e.pending_review))
-            and (not q or q in (e.path + e.brief).lower())
-        ]
+
+        def matches(e):
+            return (
+                k == "全部" or k == e.kind or (k == "待复核" and e.pending_review)
+            ) and (not q or q in (e.path + e.brief).lower())
+
+        if not self.output_dir:
+            self.filtered = [e for e in self.items if matches(e)]
+        else:
+            hits = (
+                [e for e in self.output_files if matches(e)]
+                if q or self.output_open
+                else []
+            )
+            self.filtered = (
+                hits
+                if self.output_open
+                else [e for e in self.core_files if matches(e)] + hits
+            )
+            self.output_toggle.setText(
+                "收起运行产物" if self.output_open else "进入运行产物"
+            )
+            self.search.setPlaceholderText(
+                "在运行产物中搜索文件名、路径或摘要"
+                if self.output_open
+                else "搜索项目文件（包含已折叠的运行产物）"
+            )
+            if self.output_open:
+                detail = (
+                    f"正在查看 output · {len(hits):,} / {len(self.output_files):,} 项"
+                )
+            elif q:
+                detail = f"已折叠 · 本次搜索命中 {len(hits):,} 项，已显示在结果中"
+            else:
+                detail = "已折叠 · 搜索仍可命中产物"
+            self.output_caption.setText(
+                f"运行产物 · {len(self.output_files):,} 项   |   {detail}"
+            )
+            self.output_caption.setToolTip(str(self.output_dir))
         labels = None
         if self.axis.currentIndex() == 1:
             owners = {e.path: k for k in self.active_scope for e in self.groups[k]}
@@ -2224,7 +2795,8 @@ class Window(QMainWindow):
                 labels[e.path] = title(key) if names[title(key)] == 1 else key
         elif self.axis.currentIndex() == 2:
             labels = {e.path: (e.ext.upper() or "无扩展名") for e in self.filtered}
-        self.map.reset(self.filtered, self.g, labels)
+        base = str(self.output_dir) if self.output_open and self.output_dir else self.g
+        self.map.reset(self.filtered, base, labels)
         if not self.filtered and self.g in self.cat.folders and not self.items:
             self.map_hint.setText(
                 "在其他项目的归类菜单中选择此专题，便可在这里查看分块。"
@@ -2233,11 +2805,14 @@ class Window(QMainWindow):
     def breadcrumb(self):
         if not self.map.stack:
             return
-        self.crumb.setText("  /  ".join(x[2] for x in self.map.stack)[-55:])
+        names = [x[2] for x in self.map.stack]
+        if self.output_open:
+            names[0] = f"{self.output_dir.parent.name}  /  运行产物"
+        self.crumb.setText("  /  ".join(names)[-55:])
         self.crumb.setToolTip(str(self.map.stack[-1][0]))
         self.subset = False
         self.change_display()
-        self.up.setEnabled(len(self.map.stack) > 1)
+        self.up.setEnabled(self.output_open or len(self.map.stack) > 1)
         self.map_hint.setText(
             f"{len(self.map.stack[-1][1]):,} 项   ·   {self.mode.currentText()}分配面积   ·   点击目录进入，点击文件查看列表，右键返回。"
         )
@@ -2254,6 +2829,8 @@ class Window(QMainWindow):
     def go_up(self):
         if self.subset:
             self.breadcrumb()
+        elif self.output_open and len(self.map.stack) == 1:
+            self.toggle_run_output()
         else:
             self.map.back()
 
@@ -2268,7 +2845,7 @@ class Window(QMainWindow):
             return
         self.subset = False
         if self.map.stack:
-            self.up.setEnabled(len(self.map.stack) > 1)
+            self.up.setEnabled(self.output_open or len(self.map.stack) > 1)
             if mode != 1:
                 self.populate(self.map.stack[-1][1])
 
@@ -2409,16 +2986,25 @@ class Window(QMainWindow):
             False,
         )
         if ok and (e.pending_review or dest != self.cat.owner(e)):
+            current_project = self.g
+            old_owner = self.cat.owner(e)
             self.cat.links[e.path] = dest
             e.pending_review = False
             e.inferred = ""
-            self.recommendations.clear()
+            for affected in (current_project, old_owner, dest):
+                self.recommendations.pop(affected, None)
             self.groups = self.cat.groups()
             self.autosave()
             self.checks.clear()
             self.filter.clear()
             self.list_projects()
-            self.select(self.node_by_key[dest])
+            target_key = (
+                current_project if current_project in self.node_by_key else dest
+            )
+            if target_key in self.node_by_key:
+                self.select(self.node_by_key[target_key])
+            if target_key == current_project and dest != current_project:
+                self.status.setText(f"已关联至 {title(dest)}（留在当前项目）")
 
     def record(self, t):
         key = self.g
@@ -2495,37 +3081,182 @@ class Window(QMainWindow):
         self.list_projects()
         self.select(self.node_by_key[name])
         self.status.setText(
-            "已在内存中新建专题。选择其他项目，点击归类并将专题设为上级。"
+            "历史快照中已新建专题，导出后保存。"
+            if self.snapshot
+            else "已新建专题（保存失败，请检查状态提示）。"
+            if self.dirty
+            else "已新建并自动保存专题。选择其他项目，点击归类并将专题设为上级。"
         )
 
-    def pending(self):
-        if not self.cat or not self.pending_keys:
-            self.status.setText(
-                "当前没有待复核的逻辑分组" if self.cat else "扫描后会在这里列出暂定项目"
-            )
+    def analyze_hierarchy(self, dialog, keys):
+        if self.job or self.snapshot or self.dirty or not keys:
             return
+        keys = [k for k in keys if k in self.parents and k not in self.cat.parents]
+        if not keys:
+            return
+        try:
+            profile = self.model_for("项目归类")
+            invoke = mp.adapter(profile)
+        except ValueError as exc:
+            QMessageBox.warning(dialog, "无法批量分析", str(exc))
+            return
+        purpose = (
+            f"分析 {len(keys)} 组，含候选上级的项目名、短摘要和层级编号"
+            f"（{profile['model']}，最多 {(len(keys) + 7) // 8} 次请求）"
+        )
+        if not self.confirm_model_send(purpose, profile["url"]):
+            return
+        parents = self.parents.copy()
+        captions = {k: self.project_caption(k) for k in parents}
+        suggestions = self.hierarchy_suggestions.copy()
+
+        def ready(value):
+            results, errors = value
+            if self.parents != parents:
+                self.status.setText("项目树已变化，已丢弃本次建议。")
+                return
+            self.recommendations.update(results)
+            self.list_projects()
+            self.limit_info()
+            agreed = sum(target == parents[k] for k, (target, _) in results.items())
+            summary = (
+                f"助手与当前归属一致 {agreed} 组，建议调整 {len(results) - agreed} 组，"
+                f"未获得有效结论 {len(keys) - len(results)} 组。"
+            )
+            if errors:
+                summary += " " + errors[0]
+            self.status.setText(summary)
+            self.pending(report=summary)
+
+        dialog.accept()
+        self.task(
+            "批量分析项目层级",
+            lambda progress: hierarchy_review.analyze(
+                keys, parents, captions, suggestions, invoke, progress
+            ),
+            ready,
+        )
+
+    def confirm_hierarchy(self, dialog, keys, use_suggestions):
+        if self.job or self.snapshot or self.dirty or not keys:
+            return
+        if any(k not in self.parents or k in self.cat.parents for k in keys):
+            QMessageBox.warning(dialog, "无法批量确认", "项目已锁定或不在当前索引中。")
+            return
+        if use_suggestions and any(k not in self.hierarchy_suggestions for k in keys):
+            return
+        changes = {
+            k: self.hierarchy_suggestions[k][0] if use_suggestions else self.parents[k]
+            for k in keys
+        }
+        preview = []
+        for key, target in changes.items():
+            origin = "当前归属"
+            if use_suggestions:
+                origin = (
+                    "助手建议"
+                    if self.recommendations.get(key, (None,))[0] == target
+                    else "名称匹配"
+                )
+            preview.append(
+                f"【{origin}】{key}\n{self.parents[key] or '顶层'} → {target or '顶层'}"
+            )
+        d = QDialog(dialog)
+        d.setWindowTitle("确认项目归属")
+        d.resize(700, 455)
+        layout = QVBoxLayout(d)
+        layout.addWidget(label(f"锁定 {len(changes)} 组项目归属", "hero"))
+        info = label(
+            "后续扫描会保留这些上级，旧版回收也会跳过已锁定的项目。"
+            "本次只调整项目树，不移动文件。整批可在「审核与回退」中回退。",
+            "hint",
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        layout.addWidget(viewer("\n\n".join(preview)), 1)
+        cancel = btn("取消", d.reject)
+        cancel.setDefault(True)
+        commit = btn("确认锁定", d.accept, "primary")
+        commit.setAutoDefault(False)
+        layout.addWidget(row(None, cancel, commit))
+        if d.exec() != QDialog.Accepted:
+            return
+        cat, groups, parents = self.cat, self.groups, self.parents
+        storage = self.storage
+
+        def save_batch(progress):
+            candidate = hierarchy.prepare_batch(cat, groups, parents, changes)
+            storage.commit(candidate)
+            return candidate
+
+        def saved(candidate):
+            self.cat = candidate
+            self.checks.clear()
+            for k in changes:
+                self.recommendations.pop(k, None)
+            self.list_projects()
+            if self.g in self.groups and self.stack.currentIndex() == 1:
+                if self.g in self.node_by_key:
+                    self.select(self.node_by_key[self.g])
+                else:
+                    self.refresh_scope()
+            message = f"已锁定 {len(changes)} 组归属，可在「审核与回退」中整批回退。"
+            self.status.setText(message)
+            if self.pending_keys:
+                self.pending(report=message)
+
+        dialog.accept()
+        self.task("保存项目层级", save_batch, saved, can_cancel=False)
+
+    def pending(self, focus="", report=""):
+        if not self.cat or not self.groups:
+            self.status.setText("扫描后可查看项目层级")
+            return
+        self.refresh_hierarchy()
         d = QDialog(self)
-        d.setWindowTitle("待处理 · 复核层级")
-        d.resize(850, 590)
-        d.setMinimumSize(690, 440)
+        d.setWindowTitle("审核与回退 · 复核项目层级")
+        d.resize(960, 620)
+        d.setMinimumSize(750, 460)
         l = QVBoxLayout(d)
         l.setContentsMargins(18, 16, 18, 13)
         l.setSpacing(9)
+        states = ("待复核", "自动归属", "已锁定")
+        partitions = {state: [] for state in states}
+        for key in self.groups:
+            partitions[self.hierarchy_status(key)].append(key)
+        counts = "    ".join(f"{state} {len(partitions[state])}" for state in states)
+        l.addWidget(row(label("复核项目层级", "hero"), None, label(counts, "tag")))
         l.addWidget(
             row(
-                label("复核项目层级", "hero"),
+                label("自动归属无需确认。", "hint"),
+                label("这里只调整项目树的显示归属，不会移动磁盘文件。", "hint"),
                 None,
-                label(f"待复核 {len(self.pending_keys)} 组", "tag"),
             )
         )
-        l.addWidget(label("这里只调整项目树的显示归属，不会移动磁盘文件。", "hint"))
-        search = field("搜索项目名称、摘要、路径或当前上级")
+        if report:
+            result = label(report, "hint")
+            result.setWordWrap(True)
+            l.addWidget(result)
+        scope = QComboBox()
+        scope.setAccessibleName("层级状态")
+        for state in states:
+            scope.addItem(f"{state}（{len(partitions[state])}）", state)
+        scope.addItem("全部项目", "")
+        if focus in self.groups:
+            scope.setCurrentIndex(states.index(self.hierarchy_status(focus)))
+        search = field("搜索项目、摘要、路径或上级")
         search.setAccessibleName("搜索待复核项目")
-        l.addWidget(search)
+        search.setClearButtonEnabled(True)
+        select_all = btn("全选当前列表", lambda: items.selectAll())
+        l.addWidget(row(scope, (search, 1), select_all))
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
         items = QListWidget()
-        items.setAccessibleName("待复核项目")
+        items.setObjectName("hierarchyReview")
+        items.setAccessibleName("复核项目层级")
+        items.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        items.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        items.setTextElideMode(Qt.ElideRight)
         items.setAlternatingRowColors(True)
         items.setMinimumWidth(220)
         split.addWidget(items)
@@ -2533,6 +3264,7 @@ class Window(QMainWindow):
         panel, detail_layout = box(style="panel", pad=14, gap=8)
         selected_title = label("选择一个项目", "hero")
         selected_title.setWordWrap(True)
+        selected_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         detail_layout.addWidget(selected_title)
         meta = label("", "hint")
         meta.setWordWrap(True)
@@ -2563,7 +3295,7 @@ class Window(QMainWindow):
         split.addWidget(panel)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 2)
-        split.setSizes([305, 500])
+        split.setSizes([385, 510])
         l.addWidget(split, 1)
 
         def open_group(action):
@@ -2582,72 +3314,135 @@ class Window(QMainWindow):
                 self.tabs.setCurrentIndex(1)
             elif action == "manual":
                 self.assign()
-            elif action == "ai":
-                self.prepare()
 
         view = btn("查看项目文件", lambda: open_group("view"))
-        suggest = btn("让助手建议", lambda: open_group("ai"))
-        arrange = btn("调整层级…", lambda: open_group("manual"), "primary")
-        l.addWidget(row(view, None, suggest, arrange))
+        arrange = btn("调整层级…", lambda: open_group("manual"))
+        detail_layout.addWidget(row(view, None, arrange))
+        selection = label("", "hint")
+        analyze = btn("批量分析", lambda: self.analyze_hierarchy(d, selected()))
+        analyze.setToolTip(
+            "使用「项目归类」模型，仅发送项目名、短摘要和编号。建议在本次会话内有效。"
+        )
+        keep = btn("接受当前归属", lambda: self.confirm_hierarchy(d, selected(), False))
+        apply = btn(
+            "接受建议",
+            lambda: self.confirm_hierarchy(d, selected(True), True),
+            "primary",
+        )
+        l.addWidget(row(selection, None, analyze, keep, apply))
+        for button in (view, arrange, select_all, analyze, keep, apply):
+            button.setAutoDefault(False)
+
+        def selected(suggested=False):
+            keys = [item.data(Qt.UserRole) for item in items.selectedItems()]
+            return [
+                k
+                for k in keys
+                if k not in self.cat.parents
+                and (not suggested or k in self.hierarchy_suggestions)
+            ]
+
+        def sync_buttons():
+            count = len(selected())
+            proposals = len(selected(True))
+            modifiable = not (self.job or self.snapshot or self.dirty)
+            total = len(items.selectedItems())
+            note = (
+                f"跳过已锁定 {total - count} 组"
+                if total > count
+                else "Ctrl / Shift 多选"
+            )
+            selection.setText(f"已选 {total} 组 · {note}")
+            select_all.setEnabled(bool(items.count()))
+            keep.setText(f"接受当前归属（{count}）")
+            apply.setText(f"接受建议（{proposals}）")
+            analyze.setEnabled(modifiable and count > 0)
+            keep.setEnabled(modifiable and count > 0)
+            apply.setEnabled(modifiable and proposals > 0)
 
         def show_selection():
             item = items.currentItem()
-            for b in (view, suggest, arrange):
-                b.setEnabled(bool(item))
+            view.setEnabled(bool(item))
+            arrange.setEnabled(
+                bool(item) and not (self.job or self.snapshot or self.dirty)
+            )
             if not item:
-                selected_title.setText("没有匹配项目")
+                clear = scope.currentData() == "待复核" and not self.pending_keys
+                selected_title.setText(
+                    "没有需要复核的项目" if clear else "没有匹配项目"
+                )
                 meta.setText("")
-                current.setText("未选择")
-                proposed.setText("未选择")
-                explain.setText("换个搜索词，或清空搜索恢复列表。")
+                current.setText("—")
+                proposed.setText("—")
+                explain.setText(
+                    "目录归属清晰的项目已自动采用。可切换到「自动归属」查看。"
+                    if clear
+                    else "换个搜索词或切换层级状态。"
+                )
                 raw.clear()
                 return
             g = item.data(Qt.UserRole)
             parent = self.parents[g]
-            exists = g in self.recommendations
-            rec, reason = self.recommendations.get(g, (None, ""))
+            agent, agent_reason = self.recommendations.get(g, (None, ""))
+            rec, reason = self.hierarchy_suggestions.get(g, (None, ""))
+            status = self.hierarchy_status(g)
+            text = self.hierarchy_reasons.get(g, "")
+            if status == "已锁定":
+                text = "后续扫描沿用该归属。批量操作会跳过此项，手动调整可解除锁定。"
+            elif status == "自动归属":
+                text = (
+                    "沿用最近的上级项目目录。"
+                    if parent
+                    else "没有上级项目目录，自动在顶层展示。"
+                )
+                text += "无需确认，目录变化时自动更新。"
+            if rec is not None:
+                source = "助手建议" if rec == agent else "名称匹配"
+                proposed.setText(title(rec) if rec else "顶层 · 独立项目")
+                if rec == agent and reason:
+                    text += " " + reason[:100]
+            elif agent == parent and g not in self.cat.parents:
+                source = "助手与当前归属一致"
+                proposed.setText("与当前一致")
+            else:
+                source = "保留锁定" if g in self.cat.parents else "按目录识别"
+                proposed.setText("暂无调整建议")
             selected_title.setText(self.project_caption(g))
-            meta.setText(
-                f"{len(self.groups[g])} 个直属条目 · "
-                + ("已有助手建议" if exists else "尚待复核")
-            )
+            meta.setText(f"{status} · {source} · {len(self.groups[g])} 个直属条目")
             current.setText(title(parent) if parent else "顶层 · 无上级")
-            proposed.setText(
-                ("顶层 · 独立项目" if rec == "" else title(rec))
-                if rec is not None
-                else "暂无可用建议"
-            )
-            explain.setText(
-                "建议不等于已应用。点击「调整层级」后，你仍可选择别的上级。"
-            )
+            explain.setText(text)
             raw.setPlainText(
-                "项目路径\n" + g + "\n\n" + (reason or "暂未生成建议说明。")
+                "项目路径\n"
+                + g
+                + "\n当前上级\n"
+                + (parent or "顶层")
+                + ("\n建议上级\n" + (rec or "顶层") if rec is not None else "")
+                + "\n\n"
+                + (reason or agent_reason or text)
             )
 
         def fill(*_):
             chosen = items.currentItem()
-            old = chosen.data(Qt.UserRole) if chosen else None
+            old = chosen.data(Qt.UserRole) if chosen else focus
             terms = search.text().casefold().split()
             items.blockSignals(True)
             try:
                 items.clear()
                 index = 0
-                for g in self.pending_keys:
+                for g in partitions.get(scope.currentData(), self.groups):
                     par = self.parents[g]
-                    if not all(
-                        w
-                        in (
-                            g + " " + self.project_caption(g) + " " + (par or "")
-                        ).casefold()
-                        for w in terms
-                    ):
+                    rec = self.hierarchy_suggestions.get(g, (None, ""))[0]
+                    caption = self.project_caption(g)
+                    words = " ".join((g, caption, par, rec or "")).casefold()
+                    if not all(w in words for w in terms):
                         continue
-                    mark = "已有建议" if g in self.recommendations else "待复核"
-                    item = choice(
-                        f"{self.project_caption(g)}\n{mark} · 当前：{title(par) if par else '顶层'}",
-                        g,
+                    sub = (
+                        f"{self.hierarchy_status(g)} · {title(par) if par else '顶层'}"
                     )
-                    item.setToolTip(self.project_caption(g) + "\n" + g)
+                    if rec is not None:
+                        sub += " → " + (title(rec) if rec else "顶层")
+                    item = choice(f"{caption}\n{sub}", g)
+                    item.setToolTip(caption + "\n" + g + "\n" + sub)
                     items.addItem(item)
                     if g == old:
                         index = items.count() - 1
@@ -2656,9 +3451,12 @@ class Window(QMainWindow):
             finally:
                 items.blockSignals(False)
             show_selection()
+            sync_buttons()
 
+        scope.currentIndexChanged.connect(fill)
         search.textChanged.connect(fill)
         items.currentItemChanged.connect(lambda *_: show_selection())
+        items.itemSelectionChanged.connect(sync_buttons)
         items.itemDoubleClicked.connect(lambda _: open_group("view"))
         fill()
         d.exec()
@@ -2714,6 +3512,7 @@ class Window(QMainWindow):
                 self.projects.scrollToItem(self.node_by_key[key])
 
     def set_parent(self, key, parent):
+        old_parent = self.parents.get(key, "")
         if parent is None:
             self.cat.parents.pop(key, None)
         else:
@@ -2721,7 +3520,8 @@ class Window(QMainWindow):
         self.groups = self.cat.groups()
         self.autosave()
         self.checks.clear()
-        self.recommendations.clear()
+        for affected in (key, old_parent, parent or ""):
+            self.recommendations.pop(affected, None)
         self.filter.clear()
         self.list_projects()
         if key not in self.node_by_key:
@@ -2779,7 +3579,11 @@ class Window(QMainWindow):
         combo = QComboBox()
         combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         combo.addItems([x or "顶层 · 独立分组" for x in targets])
-        choice_key = suggested if suggested in targets else self.parents[key]
+        choice_key = (
+            suggested
+            if key not in self.cat.parents and suggested in targets
+            else self.parents[key]
+        )
         combo.setCurrentIndex(targets.index(choice_key) if choice_key in targets else 0)
         l.addWidget(label("选择要设为上级的项目", "hint"))
         l.addWidget(combo)
@@ -2813,7 +3617,7 @@ class Window(QMainWindow):
         l.addWidget(
             viewer(
                 reason
-                or ("已确认" if key in self.cat.parents else "暂定")
+                or self.hierarchy_reasons.get(key, self.hierarchy_status(key))
                 + " · "
                 + (self.parents[key] or "独立项目")
                 + "\n\n"
@@ -2856,7 +3660,11 @@ class Window(QMainWindow):
         )
         self.limit_label.setToolTip(self.limit_label.text())
         self.accept_btn.setVisible(k == "项目归类")
-        self.accept_btn.setEnabled(self.g in self.recommendations)
+        self.accept_btn.setEnabled(
+            self.g in self.recommendations
+            and self.g in self.hierarchy_suggestions
+            and self.recommendations[self.g][0] == self.hierarchy_suggestions[self.g][0]
+        )
 
     def settings(self, once=False):
         d = QDialog(self)
@@ -2930,7 +3738,7 @@ class Window(QMainWindow):
 
         l.addWidget(
             row(
-                btn("重置布局", defaults),
+                btn("恢复默认", defaults),
                 None,
                 btn("取消", d.reject),
                 btn("应用设置", apply, "primary"),
@@ -3002,10 +3810,26 @@ class Window(QMainWindow):
                     pick,
                     t.split("补读回执")[0] + "\n" + targets,
                 )
+                self.list_projects()
                 self.limit_info()
             if incoming:
+                inspected = set()
+                try:
+                    import json as _json
+
+                    _, tail = t.rsplit("\n\n补读回执\n", 1)
+                    _, success = tail.split("\n\n成功补读回执\n", 1)
+                    used_raw, src_raw = success.split("\n\n候选索引\n", 1)
+                    used_ids = set(_json.loads(used_raw.strip()))
+                    for line in src_raw.splitlines():
+                        match = re.match(r"^\[(\d+)\]\s+(.+)$", line)
+                        if match and int(match[1]) in used_ids:
+                            inspected.add(match[2])
+                except (ValueError, TypeError):
+                    inspected = set()
                 for e in batch:
-                    e.pending_review = False
+                    if e.path in inspected:
+                        e.pending_review = False
                 self.table()
                 self.limit_info()
             self.record(

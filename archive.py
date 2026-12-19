@@ -1,5 +1,6 @@
 """Explicit append-only snapshots. Only Project Atlas's own archive directory is writable."""
 
+import os
 import sqlite3
 import time
 import uuid
@@ -7,7 +8,7 @@ import zlib
 from pathlib import Path
 
 from catalog import APP, Catalog, safe, size
-from hierarchy import forest, ordered
+from hierarchy import assess, forest, ordered
 
 STORE = APP / "archives"
 
@@ -19,7 +20,8 @@ def title(g):
 def rank(e):
     return (
         0
-        if e.p.name.lower() in ("readme.md", "status.md", "overview.md", "agents.md")
+        if os.path.basename(e.path).lower()
+        in ("readme.md", "status.md", "overview.md", "agents.md")
         else 1
         if e.brief and e.kind == "文档"
         else 2
@@ -64,12 +66,17 @@ def save(cat: Catalog):
         raise ValueError("档案过大，请缩小范围")
     blob = zlib.compress(data, 3)
     texts = {}
-    for i, (g, depth) in enumerate(ordered(forest(groups, cat.parents)), 1):
+    parents = forest(groups, cat.parents)
+    pending, _ = assess(parents, cat.parents, {})
+    for i, (g, depth) in enumerate(ordered(parents), 1):
         items = groups[g]
         key = f"P{i:03d}"
+        state = (
+            "待复核" if g in pending else "已锁定" if g in cat.parents else "自动归属"
+        )
         doc.append(
             "  " * depth
-            + f"- [{title(g)}](./{key}/OVERVIEW.md) · {len(items)} 项 · {g} · {'已确认' if g in cat.parents else '待处理'}"
+            + f"- [{title(g)}](./{key}/OVERVIEW.md) · {len(items)} 项 · {g} · {state}"
         )
         texts[key] = {
             "OVERVIEW.md": overview(g, items, cat),

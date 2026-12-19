@@ -1,2 +1,2 @@
 @echo off
-"%~dp0.venv\Scripts\python.exe" -B "%~dp0atlas_org.py" %*
+"%~dp0.venv\Scripts\python.exe" -B -X utf8 "%~dp0atlas_org.py" %*

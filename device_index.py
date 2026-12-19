@@ -162,10 +162,56 @@ def transport(device, mode, records=()):
     return json.loads(cp.stdout)
 
 
+def _diagnose_error(exc):
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "连接或扫描超时"
+    if isinstance(exc, ValueError):
+        message = str(exc)
+        if "超出" in message:
+            return "超出扫描数量或大小限制"
+        if "SSH 别名" in message:
+            return "SSH 别名无效"
+        if "无效" in message:
+            return "扫描返回数据无效"
+        return "扫描配置或结果无效"
+    if isinstance(exc, subprocess.CalledProcessError):
+        raw = exc.stderr or b""
+        text = (
+            raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        ).casefold()
+        if (
+            "host key verification failed" in text
+            or "remote host identification has changed" in text
+        ):
+            return "SSH 主机密钥校验失败"
+        if "permission denied" in text:
+            return "SSH 认证或目录权限不足"
+        if "could not resolve hostname" in text:
+            return "无法解析 SSH 主机"
+        if "connection refused" in text:
+            return "SSH 连接被拒绝"
+        if "python" in text and (
+            "not found" in text or "is not recognized" in text or "no such file" in text
+        ):
+            return "远端缺少 Python 运行环境"
+        if "no such file or directory" in text:
+            return "目标目录不存在"
+        if "network is unreachable" in text or "connection timed out" in text:
+            return "网络不可达或连接超时"
+        return "无法连接或扫描失败"
+    if isinstance(exc, FileNotFoundError):
+        return "找不到目标目录或 SSH 程序"
+    if isinstance(exc, PermissionError):
+        return "目录权限不足"
+    return "无法连接或扫描失败"
+
+
 class DeviceIndex:
     def __init__(self, path, now=time.time):
         self.path = Path(path)
         self.now = now
+        self._cache_stamp = None
+        self._cache_rows = {}
 
     def connect(self):
         db = sqlite3.connect(self.path)
@@ -202,39 +248,57 @@ class DeviceIndex:
                         "INSERT OR REPLACE INTO device_snapshots VALUES (?, ?, ?, NULL, NULL)",
                         (d.key, self.now(), json.dumps(rows, ensure_ascii=True)),
                     )
+                self._cache_stamp = None
+                self._cache_rows.clear()
             except (OSError, subprocess.SubprocessError, TypeError, ValueError) as exc:
-                reason = (
-                    "无法连接或扫描失败"
-                    if not isinstance(exc, subprocess.TimeoutExpired)
-                    else "连接或扫描超时"
-                )
+                reason = _diagnose_error(exc)
                 with closing(self.connect()) as db, db:
                     db.execute(
                         """INSERT INTO device_snapshots VALUES (?, NULL, '[]', ?, ?)
                                ON CONFLICT(key) DO UPDATE SET failed=excluded.failed, reason=excluded.reason""",
                         (d.key, self.now(), reason),
                     )
+                self._cache_stamp = None
+                self._cache_rows.clear()
 
     def snapshots(self, devices):
         from contextlib import closing
 
-        if not self.path.exists():
+        try:
+            info = self.path.stat()
+        except OSError:
+            self._cache_stamp = None
+            self._cache_rows.clear()
             return [(d, "未扫描", None, []) for d in devices]
+        stamp = (info.st_mtime_ns, info.st_size)
+        if stamp != self._cache_stamp:
+            self._cache_stamp = stamp
+            self._cache_rows.clear()
+        missing = [d for d in devices if d.key not in self._cache_rows]
+        if missing:
+            with closing(self.connect()) as db:
+                for d in missing:
+                    row = db.execute(
+                        "SELECT scanned, entries, reason FROM device_snapshots WHERE key=?",
+                        (d.key,),
+                    ).fetchone()
+                    if row is None:
+                        self._cache_rows[d.key] = None
+                    else:
+                        scanned, entries, reason = row
+                        self._cache_rows[d.key] = (scanned, reason, json.loads(entries))
         result = []
-        with closing(self.connect()) as db:
-            for d in devices:
-                row = db.execute(
-                    "SELECT scanned, entries, reason FROM device_snapshots WHERE key=?",
-                    (d.key,),
-                ).fetchone()
-                if row is None:
-                    result.append((d, "未扫描", None, []))
-                    continue
-                scanned, entries, reason = row
-                status = reason or (
-                    "索引较旧" if self.now() - scanned > STALE_SECONDS else "已索引"
-                )
-                result.append((d, status, scanned, json.loads(entries)))
+        now = self.now()
+        for d in devices:
+            cached = self._cache_rows.get(d.key)
+            if cached is None:
+                result.append((d, "未扫描", None, []))
+                continue
+            scanned, reason, entries = cached
+            status = reason or (
+                "索引较旧" if now - scanned > STALE_SECONDS else "已索引"
+            )
+            result.append((d, status, scanned, entries))
         return result
 
     def search(self, devices, query, limit=300, *, snapshots=None):
@@ -263,7 +327,7 @@ class DeviceIndex:
                     grouped[size].append((d, (n, size, stamp)))
         candidates = [
             item
-            for size, group in sorted(grouped.items())
+            for size, group in sorted(grouped.items(), reverse=True)
             if len({d.physical_device for d, _ in group}) > 1
             for item in group
         ]

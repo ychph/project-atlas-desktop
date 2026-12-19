@@ -42,6 +42,8 @@ QTreeWidget#projects QScrollBar::add-line:vertical,QTreeWidget#projects QScrollB
 QTreeWidget#projects QScrollBar::add-page:vertical,QTreeWidget#projects QScrollBar::sub-page:vertical{background:none}
 QSpinBox{padding:7px;background:white;border:1px solid #d2dde3;border-radius:6px;min-width:78px}
 QDialog QListWidget::item{padding:9px;border-bottom:1px solid #e4edef}
+QListWidget#hierarchyReview::item:selected{background:#d8f2eb;color:#134b44;border-left:3px solid #087568}
+QListWidget#hierarchyReview::item:focus{background:#bfe9dd;color:#113c36}
 
 QSplitter::handle {background:#D7E3E6;border-radius:3px}
 QSplitter::handle:horizontal {margin:2px 2px}

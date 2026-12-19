@@ -20,3 +20,16 @@ archives/
 *.ico
 .atlas-recovery/
 atlas-task-*/
+config/
+*.pfx
+*.p12
+*.py[cod]
+*.tmp
+release-*-tests.txt
+.coverage
+build/
+dist/
+Atlas-recycle-*/
+Atlas-archive-*/
+Atlas-copy-*/
+Atlas-hold-*/

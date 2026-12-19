@@ -21,8 +21,10 @@ def journal():
 
 
 def records():
-    root = journal()
-    return sorted(root.glob("*.intent"), reverse=True)
+    root = archive.STORE / "physical-history"
+    if not exists(root):
+        return []
+    return sorted(safe_root(root).glob("*.intent"), reverse=True)
 
 
 def mark(p):
@@ -44,11 +46,49 @@ def vault(parent):
     return safe_root(folder) / (uuid.uuid4().hex + ".bak")
 
 
+def text_format(path):
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise MoveHold("无法识别文稿编码") from exc
+    else:
+        try:
+            encoding, text = "utf-8", raw.decode("utf-8")
+        except UnicodeDecodeError:
+            try:
+                encoding, text = "gb18030", raw.decode("gb18030")
+            except UnicodeDecodeError as exc:
+                raise MoveHold("无法识别文稿编码") from exc
+    if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+        newline = "\r\n"
+    elif "\r" in text and "\n" not in text:
+        newline = "\r"
+    else:
+        newline = "\n"
+    return encoding, newline
+
+
+def encode_edit(path, content):
+    encoding, newline = text_format(path)
+    text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if newline != "\n":
+        text = text.replace("\n", newline)
+    try:
+        return text.encode(encoding)
+    except UnicodeEncodeError:
+        return text.encode("utf-8")
+
+
 def latest():
     for p in records():
         if exists(p.with_suffix(".accepted")):
             break
-        if not exists(p.with_suffix(".undone")):
+        if not exists(p.with_suffix(".undone")) and not exists(
+            p.with_suffix(".aborted")
+        ):
             return p
     return None
 
@@ -140,8 +180,10 @@ def apply(files, a):
         if not parent:
             raise MoveHold("缺少目标目录")
         new = parent / a["name"]
-        if old.suffix.lower() != new.suffix.lower() or exists(new):
-            raise MoveHold("扩展名变化或目标占用")
+        if old.suffix.lower() != new.suffix.lower():
+            raise MoveHold("改名或移动须保留扩展名")
+        if exists(new):
+            raise MoveHold("目标已占用，不覆盖")
         if old.stat().st_dev != parent.stat().st_dev:
             raise MoveHold("只支持同卷移动")
     if kind in ("delete", "edit"):
@@ -155,11 +197,15 @@ def apply(files, a):
             or not content.strip()
         ):
             raise MoveHold("仅支持非空文本文稿")
-        data = content.encode("utf8")
+        data = encode_edit(old, content) if kind == "edit" else content.encode("utf8")
     root = journal()
     path = root / f"{time.time_ns()}-{uuid.uuid4().hex}.intent"
+    created_batch = None
     if kind == "pack":
+        fresh_batch = not files.batch
         new = files.out() / f"pack-{files.step:02}" / "归集.zip"
+        if fresh_batch:
+            created_batch = files.batch
     before = mark(old) if kind != "pack" else ""
     op = dict(
         kind=kind,
@@ -169,44 +215,86 @@ def apply(files, a):
         after=hashlib.sha256(data).hexdigest() if data else "",
     )
     agent.save(path, op)
+    changed = False
+    restored = True
+    tmp = None
+    try:
+        if kind == "pack":
+            result = files.run(a)
+            changed = True
+        else:
+            files.check()
+            if kind != "write" and (files.get(a["id"]) != old or mark(old) != before):
+                raise MoveHold("执行前版本变化")
+            if data:
+                tmp = vault(old.parent)
+                with tmp.open("xb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if mark(tmp) != op["after"]:
+                    raise MoveHold("写入校验失败")
+            if kind != "write":
+                old.rename(new)
+                changed = True
+            if data:
+                try:
+                    tmp.rename(old)
+                except OSError:
+                    if kind == "edit" and not exists(old):
+                        try:
+                            new.rename(old)
+                        except OSError:
+                            restored = False
+                        else:
+                            restored = True
+                            changed = False
+                    elif kind == "write" and not exists(old):
+                        restored = True
+                        changed = False
+                    else:
+                        restored = False
+                    raise
+                changed = True
+            if kind in ("move", "rename", "edit"):
+                target = old if kind == "edit" else new
+                files.refs[a["id"]] = (target, agent.checked(target))
+                files.digests.pop(a["id"], None)
+            result = dict(
+                before=files.label(old) if kind != "write" else "新建",
+                after="已备份隔离"
+                if kind == "delete"
+                else files.label(old if data else new),
+            )
+        agent.save(
+            path.with_suffix(".done"),
+            dict(after=mark(new) if kind == "pack" else op["after"]),
+        )
+    except Exception as exc:
+        if not changed and restored:
+            try:
+                agent.save(
+                    path.with_suffix(".aborted"),
+                    {"reason": type(exc).__name__, "time": time.time()},
+                )
+            except Exception:
+                pass
+            if tmp is not None and exists(tmp):
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            if created_batch is not None and exists(created_batch):
+                try:
+                    created_batch.rmdir()
+                except OSError:
+                    pass
+                else:
+                    if files.batch == created_batch:
+                        files.batch = None
+                        files.batch_id = None
+        raise
     if not hasattr(files, "changes"):
         files.changes = []
     files.changes.append(path)
-    if kind == "pack":
-        result = files.run(a)
-    else:
-        files.check()
-        if kind != "write" and (files.get(a["id"]) != old or mark(old) != before):
-            raise MoveHold("执行前版本变化")
-        if data:
-            tmp = vault(old.parent)
-            with tmp.open("xb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            if mark(tmp) != op["after"]:
-                raise MoveHold("写入校验失败")
-        if kind != "write":
-            old.rename(new)
-        if data:
-            try:
-                tmp.rename(old)
-            except OSError:
-                if kind == "edit" and not exists(old):
-                    new.rename(old)
-                raise
-        if kind in ("move", "rename", "edit"):
-            target = old if kind == "edit" else new
-            files.refs[a["id"]] = (target, agent.checked(target))
-            files.digests.pop(a["id"], None)
-        result = dict(
-            before=files.label(old) if kind != "write" else "新建",
-            after="已备份隔离"
-            if kind == "delete"
-            else files.label(old if data else new),
-        )
-    agent.save(
-        path.with_suffix(".done"),
-        dict(after=mark(new) if kind == "pack" else op["after"]),
-    )
     return result

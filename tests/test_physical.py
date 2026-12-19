@@ -155,11 +155,10 @@ class PhysicalTests(unittest.TestCase):
 
     def test_page_defaults_off_and_expands_only_selected_project(self):
         from PySide6.QtWidgets import QApplication
-
         from main import app
         from physical_ui import PhysicalPage
 
-        _a = QApplication.instance() or app()
+        _app = QApplication.instance() or app()
         page = PhysicalPage(self.base / "moves.sqlite")
         self.assertFalse(page.start_btn.isEnabled())
         self.assertFalse(page.accept_btn.isEnabled())

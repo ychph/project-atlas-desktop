@@ -1,15 +1,23 @@
 """Project Atlas task graph. Tools operate only on a selected scope and return typed receipts."""
 
 import json
+import zlib
 from pathlib import Path
 from typing import TypedDict
+from xml.etree.ElementTree import ParseError as XmlParseError
+from zipfile import BadZipFile, LargeZipFile
 
 from langgraph.graph import END, START, StateGraph
+from pypdf.errors import PyPdfError
 
 import catalog
 import task_history
 from catalog import APP, redact
 from task_agent import MoveHold, Tools, parse
+
+
+DEFAULT_CALLS = 16
+MAX_CALLS = 128
 
 
 class State(TypedDict, total=False):
@@ -32,15 +40,22 @@ def execute(
     *,
     turns=(),
     readable=False,
+    allow_quarantine=False,
     projects=None,
+    index_entries=None,
     devices=None,
     organize=None,
-    budget=16,
+    budget=DEFAULT_CALLS,
     reviewer=None,
     private=(),
 ):
-    if not goal.strip() or len(goal) > 5000 or not 2 <= budget <= 16:
-        raise ValueError("任务限 1–5000 字，预算 2–16 次")
+    if (
+        not goal.strip()
+        or len(goal) > 5000
+        or type(budget) is not int
+        or not 2 <= budget <= MAX_CALLS
+    ):
+        raise ValueError(f"任务限 1–5000 字，预算 2–{MAX_CALLS} 次")
     files = Tools(source, dest, allow) if source else None
     if files:
         files.private = tuple(private)
@@ -50,13 +65,18 @@ def execute(
     if devices:
         caps.append("devices")
     if files:
-        caps.extend(["search", "compare"])
+        caps.extend(["search", "compare", "list_dir", "tree", "stat"])
+        if index_entries is not None:
+            caps.append("index_search")
+            files.index_entries = index_entries
         if readable:
             caps.append("read")
         if dest and allow:
             caps.extend(["pack", "move"])
         if allow:
-            caps.extend(["rename", "delete", "write", "undo"])
+            caps.extend(["rename", "write", "undo"])
+            if allow_quarantine is True:
+                caps.append("delete")
         if readable and allow:
             caps.append("edit")
         if organize:
@@ -65,6 +85,7 @@ def execute(
     system = (APP / "skills" / "task.md").read_text(encoding="utf-8-sig")
     receipts = []
     complete = set()
+    read_pages = {}
     reads = {}
     seen = set()
     calls = errors = 0
@@ -83,6 +104,12 @@ def execute(
                 reviewed=reviewed,
             ),
         }
+
+    def completion_status():
+        failed = [r for r in receipts if not r["ok"]]
+        if not failed:
+            return "finished"
+        return "retried" if all("retried_at" in r for r in failed) else "partial"
 
     def packet():
         recent = []
@@ -111,10 +138,13 @@ def execute(
             project=redact(Path(source).name) if source else "",
         )
 
-    def failure(tool, error):
+    def failure(tool, error, action=None):
         nonlocal errors
         errors += 1
-        receipts.append(dict(tool=tool, ok=False, error=redact(str(error))[:220]))
+        item = dict(tool=tool, ok=False, error=redact(str(error))[:220])
+        if action and tool in ("move", "rename") and str(error) == "目标已占用，不覆盖":
+            item["collision_id"] = action.get("id")
+        receipts.append(item)
         if errors >= 3:
             return finish("blocked", "连续三次受阻，已停止。")
         return {"route": "review" if not reviewed and budget - calls >= 2 else "decide"}
@@ -153,9 +183,7 @@ def execute(
                     return finish("ask", msg)
                 if not any(r["ok"] and r["tool"] != "plan" for r in receipts):
                     return finish("blocked" if errors else "answer", msg)
-                return finish(
-                    "partial" if any(not r["ok"] for r in receipts) else "finished", msg
-                )
+                return finish(completion_status(), msg)
             return {"action": action, "route": "act"}
         except (ValueError, RecursionError, TypeError) as exc:
             return failure("invalid", exc)
@@ -226,26 +254,63 @@ def execute(
                     kind="文档",
                     group=str(files.source),
                 )
-                text = catalog.read(e, off + 2201)
-                files.get(a["id"])
-                if not text[off:]:
-                    raise MoveHold("无可读取的片段")
+                short_text = e.n <= 8800 and p.suffix[1:].lower() in catalog.TEXT
+                if short_text:
+                    pages = read_pages.get(a["id"])
+                    if not pages or pages["stamp"] != e.stamp:
+                        whole = catalog.read(e, 9000)
+                        pages = {
+                            "stamp": e.stamp,
+                            "text": whole,
+                            "edges": {},
+                            "hidden": "[已隐藏]" in whole,
+                        }
+                        read_pages[a["id"]] = pages
+                        complete.discard(a["id"])
+                    whole = pages["text"]
+                    files.get(a["id"])
+                    if off >= len(whole) and not (not whole and off == 0):
+                        raise MoveHold("无可读取的片段")
+                    excerpt = whole[off : off + 2200]
+                    next_offset = off + 2200 if len(whole) > off + 2200 else None
+                else:
+                    text = catalog.read(e, off + 2201)
+                    files.get(a["id"])
+                    if not text[off:]:
+                        raise MoveHold("无可读取的片段")
+                    excerpt = text[off : off + 2200]
+                    next_offset = off + 2200 if len(text) > off + 2200 else None
                 out = dict(
                     id=a["id"],
                     path=files.label(p),
                     offset=off,
                     version=e.stamp,
-                    excerpt=text[off : off + 2200],
-                    next=off + 2200 if len(text) > off + 2200 else None,
+                    excerpt=excerpt,
+                    next=next_offset,
                 )
                 reads[(a["id"], off)] = out
-                if (
-                    not off
-                    and out["next"] is None
-                    and e.n <= 8800
-                    and "[已隐藏]" not in text
-                ):
-                    complete.add(a["id"])
+                if short_text:
+                    pages["edges"][off] = out["next"]
+                    if pages["hidden"]:
+                        complete.discard(a["id"])
+                    else:
+                        cursor = 0
+                        for _ in range(100):
+                            if cursor not in pages["edges"]:
+                                complete.discard(a["id"])
+                                break
+                            nxt = pages["edges"][cursor]
+                            if nxt is None:
+                                complete.add(a["id"])
+                                break
+                            if type(nxt) is not int or nxt <= cursor:
+                                complete.discard(a["id"])
+                                break
+                            cursor = nxt
+                        else:
+                            complete.discard(a["id"])
+                else:
+                    complete.discard(a["id"])
             else:
                 files.step = calls
                 if kind == "organize":
@@ -264,18 +329,50 @@ def execute(
                     out = task_history.apply(files, a)
                 else:
                     out = files.run(a)
+                if kind in ("move", "rename"):
+                    target_id = a.get("id")
+                    for earlier in receipts:
+                        if (
+                            not earlier["ok"]
+                            and earlier["tool"] == kind
+                            and earlier.get("collision_id") == target_id
+                            and "retried_at" not in earlier
+                        ):
+                            earlier["retried_at"] = calls
                 if kind in ("rename", "move", "undo", "delete", "edit", "write"):
                     complete.clear()
+                    read_pages.clear()
                     reads.clear()
                     seen.clear()
-            if kind in ("search", "read", "compare", "projects", "devices"):
+            if kind in (
+                "search",
+                "tree",
+                "list_dir",
+                "stat",
+                "index_search",
+                "read",
+                "compare",
+                "projects",
+                "devices",
+            ):
                 seen.add(key)
             receipts.append(dict(tool=kind, ok=True, **out))
             errors = 0
             return {"route": "decide"}
+        except (
+            BadZipFile,
+            LargeZipFile,
+            XmlParseError,
+            zlib.error,
+            PyPdfError,
+            EOFError,
+        ):
+            return failure(kind, MoveHold("文件损坏或无法解析"), a)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return failure(
-                kind, exc if isinstance(exc, MoveHold) else type(exc).__name__
+                kind,
+                exc if isinstance(exc, MoveHold) else type(exc).__name__,
+                a,
             )
 
     graph = StateGraph(State)

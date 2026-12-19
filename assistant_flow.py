@@ -16,6 +16,7 @@ from catalog import APP, Budget, is_history, read, redact
 
 ROUTER_HOST = "openrouter.ai"
 DEEPSEEK_HOST = "api.deepseek.com"
+GLM_HOST = "open.bigmodel.cn"
 DEFAULT_MAX_TOKENS = 8192
 MAX_TOKENS_LIMIT = 384000
 RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -36,6 +37,7 @@ class Choice(BaseModel):
 
 class State(TypedDict, total=False):
     used: list[int]
+    read_ok: list[int]
     calls: int
     selected: list[int]
     evidence: str
@@ -72,8 +74,15 @@ def endpoint(url):
         and path == "/api/v1"
     ):
         return "https", ROUTER_HOST, 443, path
+    if (
+        u.scheme == "https"
+        and u.hostname == GLM_HOST
+        and port in (None, 443)
+        and path == "/api/paas/v4"
+    ):
+        return "https", GLM_HOST, 443, path
     raise ValueError(
-        "支持本机 HTTP /v1、DeepSeek 官方 HTTPS 或 https://openrouter.ai/api/v1"
+        "支持本机 HTTP /v1、智谱 GLM、DeepSeek 官方 HTTPS 或 https://openrouter.ai/api/v1"
     )
 
 
@@ -137,6 +146,8 @@ def request(url, path, body=None, *, key=None):
         # Legacy keys are local only.
         if host == ROUTER_HOST:
             key = os.getenv("OPENROUTER_API_KEY", "")
+        elif host == GLM_HOST:
+            key = os.getenv("GLM_API_KEY", "")
         elif host == DEEPSEEK_HOST:
             key = os.getenv("DEEPSEEK_API_KEY", "")
         else:
@@ -153,10 +164,12 @@ def request(url, path, body=None, *, key=None):
     if cloud and not key:
         raise ValueError(
             "请在模型管理中保存密钥，或设置 "
-            + ("OPENROUTER_API_KEY" if host == ROUTER_HOST else "DEEPSEEK_API_KEY")
+            + {ROUTER_HOST: "OPENROUTER_API_KEY", GLM_HOST: "GLM_API_KEY"}.get(
+                host, "DEEPSEEK_API_KEY"
+            )
         )
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if key:
+    if key and port != 18038:
         headers["Authorization"] = "Bearer " + key
     route = prefix.rstrip("/") + "/" + path.lstrip("/")
     attempts = 3 if cloud else 1
@@ -209,7 +222,9 @@ def request(url, path, body=None, *, key=None):
                 raise ValueError(
                     "未连接到云端 API，请检查网络、DNS、代理或证书"
                 ) from ex
-            raise ValueError("未连接到本机模型，请检查端口或服务状态") from ex
+            raise ValueError(
+                "未连接到本机模型，请检查端口或服务状态（%s:%s）" % (host, port)
+            ) from ex
         finally:
             if conn is not None:
                 conn.close()
@@ -232,7 +247,7 @@ def adapter(url, model, *, key=None, tokens=None, temperature=0.1):
         raise ValueError("请先填写模型 ID 或读取列表")
     _, host, _, _ = endpoint(url)
     model = model.strip()
-    cloud = host == DEEPSEEK_HOST
+    cloud = host in (DEEPSEEK_HOST, GLM_HOST)
     token_limit = tokens or max_tokens()
 
     def infer(system, prompt):
@@ -445,6 +460,7 @@ def run(
 
     def gather(state):
         texts = []
+        read_ok = []
         for i in state["selected"]:
             e = pool[i - 1]
             progress("只读补证 · " + ("来源线索" if is_history(e) else e.p.name))
@@ -458,8 +474,11 @@ def run(
             except Exception:
                 t = ""
             texts.append(f"[{i}] " + (t or "仅元数据，未取得正文"))
+            if t.strip() and not is_history(e):
+                read_ok.append(i)
         return {
             "used": state["used"] + state["selected"][: len(texts)],
+            "read_ok": state.get("read_ok", []) + read_ok,
             "evidence": state["evidence"] + "\n" + "\n".join(texts),
         }
 
@@ -518,7 +537,7 @@ def run(
             if i in refs or i in state["used"]
         )
         return {
-            "answer": f"模型建议 · {skill} · {state['calls'] + 1} 次推理 · 补读 {len(state['used'])} 项 · 未人工核实\n{result}\n\n补读回执\n{state['used']}\n\n候选索引\n{sources}"
+            "answer": f"模型建议 · {skill} · {state['calls'] + 1} 次推理 · 补读 {len(state['used'])} 项 · 未人工核实\n{result}\n\n补读回执\n{state['used']}\n\n成功补读回执\n{state.get('read_ok', [])}\n\n候选索引\n{sources}"
         }
 
     graph = StateGraph(State)
@@ -533,6 +552,6 @@ def run(
     graph.add_conditional_edges("read", more, ["plan", "answer"])
     with tracing_context(enabled=False):
         return graph.compile().invoke(
-            {"selected": [], "calls": 0, "used": [], "evidence": ""},
+            {"selected": [], "calls": 0, "used": [], "read_ok": [], "evidence": ""},
             config={"recursion_limit": budget.rounds * 2 + 4},
         )["answer"]

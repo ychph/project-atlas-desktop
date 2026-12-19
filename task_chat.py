@@ -3,15 +3,16 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import stat
 import uuid
-from pathlib import Path
-from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
+from zipfile import ZipFile, BadZipFile, ZIP_DEFLATED
 
 from catalog import APP, redact
-from organization import read_json_file
+from recycle_paths import reserved as recycle_reserved
 from physical import MoveHold, components, exists, fingerprint, safe_root, safe_stat
+from organization import read_json_file
 
 VERSION = re.compile(
     r"(?:^|[-_. ])(?:old|legacy|archive|backup|prototype|draft|v(?:er(?:sion)?)?\d+(?:[._-]\d+)*)(?=$|[-_. ])|旧版|历史版本|原型|备份|草稿",
@@ -95,6 +96,8 @@ def under(a, b):
 
 def root(path):
     p = safe_root(path)
+    if recycle_reserved(p):
+        raise MoveHold("回收站只允许用独立的回收/还原流程操作")
     from ctypes import windll
 
     if windll.kernel32.GetDriveTypeW(str(p.anchor)) != 3:

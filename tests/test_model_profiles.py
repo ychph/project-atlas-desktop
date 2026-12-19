@@ -62,6 +62,16 @@ class TestModels(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ai.endpoint("https://openrouter.ai.example.com/api/v1")
 
+    def test_local_key_is_never_used_for_cloud_providers(self):
+        with (
+            patch.dict(os.environ, {"ATLAS_MODEL_KEY": "local-only"}, clear=True),
+            patch.object(ai.http.client, "HTTPSConnection") as connection,
+        ):
+            for provider in ("OpenRouter", "DeepSeek", "智谱 GLM"):
+                with self.subTest(provider=provider), self.assertRaises(ValueError):
+                    ai.models(mp.PRESETS[provider][0])
+            connection.assert_not_called()
+
     def test_review_and_long_answer(self):
         msg = "文" * 20000
         reviewer = Mock(return_value="retry")

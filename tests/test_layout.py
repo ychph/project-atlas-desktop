@@ -17,7 +17,21 @@ from workspace import Workspace
 class LayoutTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._qt = QApplication.instance() or app()
+        cls.qt = QApplication.instance() or app()
+
+    def test_first_launch_has_no_selected_sources(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(Workspace, "load", return_value=None),
+        ):
+            w = Window(QSettings(tmp + "/layout.ini", QSettings.IniFormat))
+            try:
+                self.assertEqual(w.roots.count(), len(w.sources))
+                self.assertTrue(
+                    all(row.checkState() == Qt.Unchecked for row in w.sources.values())
+                )
+            finally:
+                w.close()
 
     def test_simple_mode_hides_numbers_not_actions_and_persists(self):
         with (
@@ -125,7 +139,7 @@ class LayoutTest(unittest.TestCase):
             w.install(cat, True)
             tree = w.projects
             tree.setAnimated(False)
-            self._qt.processEvents()
+            self.qt.processEvents()
 
             def drop(source, dest, confirm=False):
                 tree.setCurrentItem(w.node_by_key[source])
@@ -236,7 +250,7 @@ class LayoutTest(unittest.TestCase):
                 w.setAttribute(Qt.WA_DontShowOnScreen)
                 w.resize(1230, 810)
                 w.show()
-                self._qt.processEvents()
+                self.qt.processEvents()
                 return w
 
             w = open_window()
@@ -249,7 +263,7 @@ class LayoutTest(unittest.TestCase):
                 if name in ("files", "assistant"):
                     w.stack.setCurrentIndex(1)
                     w.tabs.setCurrentIndex(1 if name == "files" else 3)
-                    self._qt.processEvents()
+                    self.qt.processEvents()
                 pane = w.panes[name]
                 before = pane.sizes()
                 pane.moveSplitter(pos, 1)
@@ -272,7 +286,7 @@ class LayoutTest(unittest.TestCase):
                 if idx:
                     w.stack.setCurrentIndex(1)
                     w.tabs.setCurrentIndex(idx)
-                    self._qt.processEvents()
+                    self.qt.processEvents()
                 self.assertAlmostEqual(
                     expected[name], w.panes[name].sizes()[0], delta=2, msg=name
                 )

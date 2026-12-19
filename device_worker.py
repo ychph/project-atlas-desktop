@@ -49,9 +49,17 @@ def permitted(name):
     )
 
 
+def in_recycle_bin(path):
+    # This source can run standalone on configured Windows hosts.
+    if os.name != "nt":
+        return False
+    reserved = Path.home() / "Atlas回收站"
+    return path == reserved or reserved in path.parents
+
+
 def root_path(value):
     root = Path(value)
-    if not root.is_absolute() or root.parent == root:
+    if not root.is_absolute() or root.parent == root or in_recycle_bin(root):
         raise ValueError("explicit non-volume root required")
     for part in (root, *root.parents):
         if not traversable(part.lstat()):
@@ -118,6 +126,9 @@ def scan_windows(root, stats, prune_data, root_dirs):
             if not traversable(s):
                 continue
             p = Path(e.path)
+            if in_recycle_bin(p):
+                bucket(stats, "scope_excluded")
+                continue
             if stat.S_ISDIR(s.st_mode):
                 if folder == root and root_dirs and e.name not in root_dirs:
                     bucket(stats, "scope_excluded")
@@ -190,6 +201,8 @@ def hash_records(root, records, full):
             ):
                 continue
             p = root / rel
+            if in_recycle_bin(p):
+                continue
             if any(
                 not traversable(n.lstat()) or n.lstat().st_dev != dev
                 for n in (p, *list(p.parents)[: len(rel.parts) - 1])
@@ -265,4 +278,5 @@ def handle(request):
 
 
 if __name__ == "__main__":
-    print(json.dumps(handle(json.loads(globals()["_REQUEST"])), ensure_ascii=True))
+    # device_index.transport prepends the serialized request for SSH execution.
+    print(json.dumps(handle(json.loads(_REQUEST)), ensure_ascii=True))  # noqa: F821

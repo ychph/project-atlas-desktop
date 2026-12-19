@@ -134,11 +134,10 @@ class OrganizationTests(unittest.TestCase):
     def test_logical_ui_default_cancel_then_approved(self):
         from PySide6.QtCore import QSettings
         from PySide6.QtWidgets import QApplication
-
         from main import Window, app
         from workspace import Workspace
 
-        _qt = QApplication.instance() or app()
+        _app = QApplication.instance() or app()
         plan = self.org.preview(self.proposal((0, "逻辑项目族")))
         f = self.base / "plan.json"
         f.write_text(json.dumps(plan), encoding="utf8")

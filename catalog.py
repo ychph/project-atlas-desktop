@@ -1,6 +1,7 @@
 """Read-only local evidence gathering. No task here writes to the scanned tree."""
 
 import codecs
+import shared_env
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import time
 import zipfile
 from collections import defaultdict
 from pathlib import Path
+from recycle_paths import reserved as recycle_reserved
 from xml.etree import ElementTree
 
 import zstandard
@@ -156,7 +158,7 @@ def safe(p: Path):
 
 
 def allowed(p: Path):
-    if not safe(p) or p == APP or APP in p.parents:
+    if recycle_reserved(p) or not safe(p) or p == APP or APP in p.parents:
         return False
     for paths in SOURCES.values():
         for root in paths:
@@ -230,6 +232,13 @@ class Catalog(BaseModel):
     tool_paths: list[str] | None = None
     special_dirs: dict[str, str] = Field(default_factory=dict)
 
+    environments: dict[str, dict] = Field(default_factory=dict)
+    environment_suggestions: dict[str, str] = Field(default_factory=dict)
+    environment_exceptions: list[str] = Field(default_factory=list)
+
+    def environment_paths(self):
+        return tuple(Path(k) for k in self.environments)
+
     def private_dirs(self):
         return [Path(k) for k, v in self.special_dirs.items() if v == "会话记录"]
 
@@ -256,7 +265,16 @@ class Catalog(BaseModel):
     links: dict[str, str] = Field(default_factory=dict)
 
     def project_files(self):
-        return [e for e in self.items if not is_history(e)]
+        excluded = self.environment_paths()
+        if not excluded:
+            return [e for e in self.items if not is_history(e)]
+        prefixes = tuple(str(p).casefold() + os.sep for p in excluded)
+        return [
+            e
+            for e in self.items
+            if not is_history(e)
+            and not os.path.normpath(e.path).casefold().startswith(prefixes)
+        ]
 
     def evidence_for(self, scope):
         rules, cache = self.directory_rules(), {}
@@ -306,7 +324,12 @@ class Catalog(BaseModel):
                     if ancestor in rules:
                         g.setdefault(rules[ancestor], [])
             g[self.owner(e, boundary)].append(e)
-        return dict(g)
+        hidden = self.environment_paths()
+        return {
+            k: v
+            for k, v in g.items()
+            if not any(Path(k).is_relative_to(d) for d in hidden)
+        }
 
 
 def check(e):
@@ -462,6 +485,19 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
         cat.budgets = old.budgets.copy()
         cat.folders = old.folders.copy()
         cat.reports = old.reports.copy()
+        from copy import deepcopy
+
+        cat.environments = deepcopy(old.environments)
+        cat.environment_suggestions = dict(old.environment_suggestions)
+        cat.environment_exceptions = list(old.environment_exceptions)
+        for data in cat.environments.values():
+            data["refs"] = []
+    manual = tuple(
+        Path(k) for k, v in cat.environments.items() if v["source"] != "自动识别"
+    )
+    cat.environments = {
+        k: v for k, v in cat.environments.items() if v["source"] != "自动识别"
+    }
     # Only learn from explicit assignments, never from our own guesses.
     votes = defaultdict(set)
     for path, dest in cat.links.items():
@@ -470,12 +506,22 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
     seen = set()
 
     def visit(base, agent="", mode=""):
+        if any(base.is_relative_to(q) for q in manual):
+            cat.skipped += 1
+            return
+        if base.name.casefold() in shared_env.NAMES:
+            shared_env.probe(cat, base)
+            cat.skipped += 1
+            return
         if len(base.parts) < 2 or not allowed(base) or not base.is_dir():
             cat.issues.append("不可用或已排除 · " + str(base))
             return
         stack = [(base, base)]
         while stack:
             d, group = stack.pop()
+            if any(d.is_relative_to(q) for q in manual):
+                cat.skipped += 1
+                continue
             if d in seen:
                 continue
             seen.add(d)
@@ -486,6 +532,16 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
                 cat.issues.append("无法列举 · " + str(d))
                 continue
             names = {x.name.lower() for x in entries}
+            if (
+                not agent
+                and names.intersection({"pyvenv.cfg", "conda-meta"})
+                and str(d) not in cat.environment_exceptions
+            ):
+                kind = shared_env.detected(d)
+                if kind:
+                    shared_env.record(cat, d, kind)
+                    cat.skipped += 1
+                    continue
             if (
                 not agent
                 and (d == base or d.parent == base or ".git" in names)
@@ -500,6 +556,8 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
                 if len(cat.items) % 250 == 0:
                     progress(f"读取目录 · {len(cat.items):,} 个文件")
                 p = Path(x.path)
+                if not agent and x.name.casefold() in shared_env.NAMES:
+                    shared_env.probe(cat, p)
                 if (
                     (
                         BLOCK.search(x.name)
@@ -511,6 +569,7 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
                     or x.name.lower() in SKIP
                     or p == APP
                     or p in custom
+                    or recycle_reserved(p)
                 ):
                     cat.skipped += 1
                     continue
@@ -552,16 +611,6 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
                         if agent and mode not in ("scratch", "worktrees")
                         else str(group)
                     )
-                    prev = prior.get(str(p))
-                    if (
-                        prev
-                        and prev.kind == kind
-                        and prev.group == g
-                        and not is_session
-                        and (prev.n, prev.stamp) == (s.st_size, s.st_mtime_ns)
-                    ):
-                        cat.items.append(prev.model_copy())
-                        continue
                     e = Entry(
                         path=str(p),
                         n=s.st_size,
@@ -610,6 +659,9 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
         for base in SOURCES[agent]:
             if base in selected and base.exists():
                 visit(base, agent, base.name)
+    shared_env.application_reference(cat)
+    for key in cat.environments:
+        cat.environment_suggestions.pop(key, None)
     groups = sorted(
         {Path(e.group) for e in cat.items if Path(e.group).is_absolute()},
         key=lambda p: -len(p.parts),
@@ -621,6 +673,11 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
                 (str(g) for g in groups if p == g or g in p.parents),
                 "待归类 · " + e.group.split(" · ")[0],
             )
+    excluded_envs = cat.environment_paths()
+
+    def environment_entry(path):
+        return any(Path(path).is_relative_to(q) for q in excluded_envs)
+
     if old and (
         any(
             x.startswith(("不可用或已排除", "无法列举", "无法访问")) for x in cat.issues
@@ -639,7 +696,12 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
         and set(old.selected_tools()) == selected
     ):
         current = {e.path: e for e in cat.project_files()}
-        prior = {e.path: e for e in old.project_files()}
+        hidden = cat.environment_paths()
+        prior = {
+            e.path: e
+            for e in old.project_files()
+            if not any(e.p.is_relative_to(q) for q in hidden)
+        }
         changed = {
             key
             for key in prior.keys() & current.keys()
@@ -655,12 +717,24 @@ def scan(roots, agents, progress, old=None, tool_paths=None, special_dirs=None):
     elif old:
         cat.changes.append("扫描范围已变，不比较增减。")
         current_paths = {e.path for e in cat.items}
-        cat.links = {k: v for k, v in cat.links.items() if k in current_paths}
+        cat.links = {
+            k: v
+            for k, v in cat.links.items()
+            if k in current_paths or environment_entry(k)
+        }
         current_groups = cat.groups()
-        cat.notes = {k: v for k, v in cat.notes.items() if k in current_groups}
+        cat.notes = {
+            k: v
+            for k, v in cat.notes.items()
+            if k in current_groups or environment_entry(k)
+        }
     if old:
         active_paths = {e.path for e in cat.items}
-        cat.links = {k: v for k, v in cat.links.items() if k in active_paths}
+        cat.links = {
+            k: v
+            for k, v in cat.links.items()
+            if k in active_paths or environment_entry(k)
+        }
     cat.changes.insert(
         0,
         f"变更待复核 · {sum(e.pending_review for e in cat.project_files())} 项（首次扫描仅建立基线）",

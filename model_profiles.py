@@ -4,9 +4,11 @@ import ctypes as ct
 import hashlib
 import json
 import uuid
+import os
+from pathlib import Path
 from ctypes import wintypes as wt
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Signal, QSettings
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -28,10 +30,11 @@ import assistant_flow as ai
 NAMESPACE = "ProjectAtlas"
 PRESETS = {
     "OpenRouter": ("https://openrouter.ai/api/v1", "qwen/qwen3.5-35b-a3b"),
+    "智谱 GLM": ("https://open.bigmodel.cn/api/paas/v4", "glm-5.3-flash"),
     "DeepSeek": ("https://api.deepseek.com", "deepseek-flash"),
     "本机兼容接口": ("http://127.0.0.1:1234/v1", ""),
 }
-TASKS = ["通用任务", "旧版本归集", "失败复核", *ai.SKILLS]
+TASKS = ["通用任务", "旧版本归集", "批量整理", "回收站", "失败复核", *ai.SKILLS]
 
 
 class Credential(ct.Structure):
@@ -98,9 +101,57 @@ def credential(profile, action="read", value=""):
     )
 
 
+PROFILE_FILE = Path(__file__).resolve().parent / "config" / "models.json"
+
+
+def desktop(settings):
+    return (
+        settings.organizationName() == "ProjectAtlas"
+        and settings.applicationName() == "Layout"
+    )
+
+
+def external_key(p):
+    host = ai.endpoint(p["url"])[1]
+    variable = {
+        ai.ROUTER_HOST: "OPENROUTER_API_KEY",
+        ai.GLM_HOST: "GLM_API_KEY",
+        ai.DEEPSEEK_HOST: "DEEPSEEK_API_KEY",
+    }.get(host)
+    if not variable or p.get("external") != variable:
+        raise ValueError("外部密钥与服务商不匹配")
+    value = os.environ.get(variable)
+    if not value and host == ai.ROUTER_HOST:
+        profiles, _ = load(QSettings("ProjectAtlas", "Layout"))
+        keys = [
+            v
+            for v in profiles.values()
+            if v.get("has_key") and ai.endpoint(v["url"]) == ai.endpoint(p["url"])
+        ]
+        if len(keys) == 1:
+            return credential(keys[0])
+        if len(keys) > 1:
+            raise ValueError(
+                "有多个 OpenRouter 凭据，请为此模型指定密钥或设置 OPENROUTER_API_KEY"
+            )
+        raise ValueError(
+            "请在任一 OpenRouter 预设中保存一次 API Key，或设置 OPENROUTER_API_KEY"
+        )
+    if not value or not value.isascii() or not value.isprintable() or " " in value:
+        raise ValueError("未找到有效的服务商密钥，请在模型管理中填写")
+    return value
+
+
 def load(settings):
     try:
-        obj = json.loads(settings.value("model_profiles_v1", "{}"))
+        if desktop(settings) and PROFILE_FILE.exists():
+            obj = json.loads(PROFILE_FILE.read_text("utf8"))
+            if obj.get("inherit_legacy"):
+                prior = json.loads(settings.value("model_profiles_v1", "{}"))
+                obj["profiles"].update(prior.get("profiles", {}))
+                obj["routes"].update(prior.get("routes", {}))
+        else:
+            obj = json.loads(settings.value("model_profiles_v1", "{}"))
         profiles = obj.get("profiles", {})
         for name, p in profiles.items():
             ai.endpoint(p["url"])
@@ -117,11 +168,38 @@ def load(settings):
         ):
             raise ValueError()
         return profiles, routes
-    except (TypeError, AttributeError, KeyError, ValueError):
+    except (OSError, TypeError, AttributeError, KeyError, ValueError):
         raise ValueError("本机模型配置损坏，请检查设置")
 
 
 def persist(settings, profiles, routes):
+    if desktop(settings) and PROFILE_FILE.exists():
+        from PySide6.QtCore import QSaveFile, QIODevice
+
+        out = QSaveFile(str(PROFILE_FILE))
+        allowed = {
+            "url",
+            "model",
+            "id",
+            "has_key",
+            "provider",
+            "tokens",
+            "temperature",
+            "external",
+        }
+        clean = {
+            k: {a: b for a, b in p.items() if a in allowed} for k, p in profiles.items()
+        }
+        data = json.dumps(
+            dict(profiles=clean, routes=routes), ensure_ascii=False, indent=2
+        ).encode()
+        if (
+            not out.open(QIODevice.WriteOnly)
+            or out.write(data) != len(data)
+            or not out.commit()
+        ):
+            raise ValueError("模型配置文件保存失败")
+        return
     settings.setValue(
         "model_profiles_v1",
         json.dumps(dict(profiles=profiles, routes=routes), ensure_ascii=False),
@@ -148,6 +226,8 @@ def resolve(settings, task, url, model):
 def key_for(p):
     if "id" not in p:
         return None
+    if p.get("external") and not p["has_key"]:
+        return external_key(p)
     return credential(p) if p["has_key"] else ""
 
 
@@ -284,6 +364,10 @@ class Manager(QDialog):
         self.secret.setPlaceholderText(
             "已保存，留空沿用；更换地址请新建配置"
             if p.get("has_key")
+            else "留空共用唯一的 OpenRouter 密钥或环境变量"
+            if p.get("external") == "OPENROUTER_API_KEY"
+            else "留空沿用服务商环境变量"
+            if p.get("external")
             else self.secret.placeholderText()
         )
         if p:
@@ -318,7 +402,14 @@ class Manager(QDialog):
         if old and ep != ai.endpoint(old["url"]):
             raise ValueError("变更接口请新建配置，避免沿用原密钥")
         secret = self.secret.text().strip()
-        if not secret and not old.get("has_key") and ep[0] == "https":
+        if secret and ep[2] == 18038:
+            raise ValueError("此转发端口不接收密钥")
+        if (
+            not secret
+            and not old.get("has_key")
+            and not old.get("external")
+            and ep[0] == "https"
+        ):
             raise ValueError("请填写此服务商的 API Key")
         p = dict(
             id=old.get("id", uuid.uuid4().hex),
@@ -329,6 +420,8 @@ class Manager(QDialog):
             tokens=self.tokens.value(),
             has_key=bool(secret or old.get("has_key")),
         )
+        if not secret and old.get("external"):
+            p["external"] = old["external"]
         if any(x.startswith("sk-") for x in [name, p["model"]]):
             raise ValueError("密钥只能填在 API Key 一栏")
         return name, p, secret

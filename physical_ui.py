@@ -1,7 +1,7 @@
 """Owner UI for scoped physical moves; never opened/scanned automatically."""
 
-import sqlite3
 import time
+import sqlite3
 from pathlib import Path, PureWindowsPath
 
 from PySide6.QtCore import Qt, QTimer
@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
 from physical import MoveHold, MoveStore
 
 STATUS = {
@@ -94,6 +93,11 @@ class PhysicalPage(QWidget):
         title = caption("整理结果")
         title.setObjectName("physicalTitle")
         headline.addWidget(title, 1)
+        self.scope_combo = QComboBox()
+        self.scope_combo.setMinimumWidth(180)
+        self.scope_combo.setToolTip("快速切换已启用的实体整理工作区")
+        self.scope_combo.currentIndexChanged.connect(self.choose_existing_scope)
+        headline.addWidget(self.scope_combo)
         self.disable_btn = button("暂停试行", self.close_scope)
         headline.addWidget(self.disable_btn)
         enable = button("选择工作区…", self.enable)
@@ -107,7 +111,9 @@ class PhysicalPage(QWidget):
         header_layout.addWidget(self.scope_label)
         body.addWidget(header)
 
-        totals = QHBoxLayout()
+        self.totals_bar = QWidget()
+        totals = QHBoxLayout(self.totals_bar)
+        totals.setContentsMargins(0, 0, 0, 0)
         totals.setSpacing(7)
         self.chips = {}
         for key, title, tone, tip in (
@@ -138,7 +144,7 @@ class PhysicalPage(QWidget):
             flow.addWidget(value)
             totals.addWidget(card, 1)
             self.chips[key] = (title, value)
-        body.addLayout(totals)
+        body.addWidget(self.totals_bar)
         self.notes = caption("")
         self.notes.setObjectName("physicalSub")
         self.notes.setVisible(False)
@@ -160,8 +166,18 @@ class PhysicalPage(QWidget):
         self.dest.setPlaceholderText("工作区内新路径，父目录须已存在")
         form.addRow("项目", self.project)
         form.addRow("批次", self.batch)
-        form.addRow("来源相对路径", self.source)
-        form.addRow("目标相对路径", self.dest)
+        src_row = QHBoxLayout()
+        src_row.setContentsMargins(0, 0, 0, 0)
+        src_row.addWidget(self.source, 1)
+        self.source_browse = button("浏览…", self.browse_source)
+        src_row.addWidget(self.source_browse)
+        dst_row = QHBoxLayout()
+        dst_row.setContentsMargins(0, 0, 0, 0)
+        dst_row.addWidget(self.dest, 1)
+        self.dest_browse = button("浏览…", self.browse_dest)
+        dst_row.addWidget(self.dest_browse)
+        form.addRow("来源相对路径", src_row)
+        form.addRow("目标相对路径", dst_row)
         self.start_btn = button("移动这一项", self.start)
         form.addRow("", self.start_btn)
         body.addWidget(self.move_form)
@@ -284,7 +300,71 @@ class PhysicalPage(QWidget):
         self.split.setStretchFactor(0, 1)
         self.split.setStretchFactor(1, 2)
         self.split.setSizes([300, 580])
+        self.refresh_scopes()
         self.reload()
+
+    def set_simple_mode(self, enabled):
+        self.totals_bar.setHidden(enabled)
+        self.count.setHidden(enabled)
+
+    def refresh_scopes(self):
+        try:
+            scopes = self.store.scopes() if self.store.path.exists() else []
+        except (MoveHold, OSError, sqlite3.Error):
+            scopes = []
+        self.scope_combo.blockSignals(True)
+        try:
+            self.scope_combo.clear()
+            self.scope_combo.addItem("已启用工作区…", "")
+            for sc in scopes:
+                self.scope_combo.addItem(sc, sc)
+            idx = self.scope_combo.findData(self.scope) if self.scope else 0
+            self.scope_combo.setCurrentIndex(max(0, idx))
+        finally:
+            self.scope_combo.blockSignals(False)
+
+    def choose_existing_scope(self):
+        chosen = self.scope_combo.currentData()
+        if not chosen or chosen == self.scope:
+            return
+        self.scope = chosen
+        for field in (self.project, self.batch, self.source, self.dest):
+            field.clear()
+        self.scope_label.setText(chosen)
+        self.notify("已切换至已启用工作区。未自动扫描或移动任何文件。")
+        self.reload()
+
+    def browse_source(self):
+        if not self.scope:
+            return
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择来源文件", self.scope)
+        if not chosen:
+            return
+        try:
+            rel = Path(chosen).relative_to(Path(self.scope)).as_posix()
+        except ValueError:
+            self.notify("请选择当前工作区内的文件。", error=True)
+            return
+        self.source.setText(rel)
+
+    def browse_dest(self):
+        if not self.scope:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "选择目标目录", self.scope)
+        if not chosen:
+            return
+        try:
+            rel_dir = Path(chosen).relative_to(Path(self.scope)).as_posix()
+        except ValueError:
+            self.notify("请选择当前工作区内的目标目录。", error=True)
+            return
+        name = (
+            Path(self.source.text().strip()).name if self.source.text().strip() else ""
+        )
+        if rel_dir == ".":
+            self.dest.setText(name)
+        else:
+            self.dest.setText(f"{rel_dir}/{name}" if name else rel_dir)
 
     @staticmethod
     def disclosure(title, fn):
@@ -375,14 +455,19 @@ class PhysicalPage(QWidget):
         ):
             scope = self.safe_call(lambda: self.store.enable(folder))
             if scope:
+                if self.scope != scope:
+                    for field in (self.project, self.batch, self.source, self.dest):
+                        field.clear()
                 self.scope = scope
                 self.scope_label.setText(scope)
+                self.refresh_scopes()
                 self.notify("范围已启用。未自动扫描或移动任何文件。")
                 self.reload()
 
     def close_scope(self):
         self.scope = ""
         self.scope_label.setText("未启用实体整理。可先选一个较小的本机目录。")
+        self.refresh_scopes()
         self.notify("已关闭试行，账本已保留。")
         self.reload()
 
@@ -428,6 +513,8 @@ class PhysicalPage(QWidget):
             label_.setAccessibleName(f"{name}：{values[key]}")
         self.disable_btn.setEnabled(bool(self.scope))
         self.start_btn.setEnabled(bool(self.scope))
+        self.source_browse.setEnabled(bool(self.scope))
+        self.dest_browse.setEnabled(bool(self.scope))
         self.form_toggle.setEnabled(bool(self.scope))
         if not self.scope:
             self.form_toggle.setChecked(False)

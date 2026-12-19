@@ -1,18 +1,17 @@
 import json
 import os
-import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 from PySide6.QtCore import QSettings
-
 import catalog
 import main
-from physical import MoveHold
-from task_chat import execute, restore
 from workspace import Workspace
+from task_chat import execute, restore
+from physical import MoveHold
 
 
 def fake(status="ready"):
@@ -98,7 +97,7 @@ class TaskChatTests(unittest.TestCase):
         self.assertTrue((self.source / "prototype" / "note.txt").is_file())
 
     def test_window_actual_page(self):
-        _qt = main.QApplication.instance() or main.app()
+        qt = main.QApplication.instance() or main.app()
         key = str(self.source)
         cat = catalog.Catalog(
             roots=[],
@@ -135,6 +134,6 @@ class TaskChatTests(unittest.TestCase):
             patch.object(w, "task", side_effect=synchronous),
         ):
             w.run_task_chat()
-        _qt.processEvents()
+        qt.processEvents()
         self.assertIn("已校验 ZIP", w.task_transcript.toPlainText())
         self.assertIn("已隔离", w.task_transcript.toPlainText())

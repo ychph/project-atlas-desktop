@@ -11,6 +11,16 @@ from device_index import Device, DeviceIndex, load_devices, transport
 
 
 class DeviceTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows recycle directory")
+    def test_scanners_agree_on_per_user_recycle_directory(self):
+        import recycle_paths
+
+        vault = Path.home() / "Atlas回收站"
+        for check in (recycle_paths.reserved, device_worker.in_recycle_bin):
+            self.assertTrue(check(vault))
+            self.assertTrue(check(vault / "old" / "README.md"))
+            self.assertFalse(check(self.root / vault.name))
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -159,11 +169,10 @@ class DeviceTests(unittest.TestCase):
     def test_two_org_views_keep_project_path_and_offline_scope(self):
         from PySide6.QtCore import QSettings, Qt
         from PySide6.QtWidgets import QApplication
-
         from main import Window, app
         from workspace import Workspace
 
-        _qt = QApplication.instance() or app()
+        _app = QApplication.instance() or app()
         platform = self.devices[0].os
         names = ["sample_source", "sample", "suite-distill", "not-classified"]
         hosts = ["one", "two", "one", "one"]
@@ -216,7 +225,8 @@ class DeviceTests(unittest.TestCase):
             )
             self.assertEqual(win.device_table.rowCount(), 1)
             self.assertEqual(
-                set(row_titles()), {"全部范围", "Demo A", "Demo B", "未分类"}
+                set(row_titles()),
+                {"全部范围", "Demo A", "Demo B", "未分类"},
             )
             sample = row_titles()["Demo A"]
             self.assertEqual(sample.childCount(), 2)
@@ -232,11 +242,10 @@ class DeviceTests(unittest.TestCase):
     def test_ui_search_uses_index_and_simple_mode_retains_device_state(self):
         from PySide6.QtCore import QSettings
         from PySide6.QtWidgets import QApplication
-
         from main import Window, app
         from workspace import Workspace
 
-        _qt = QApplication.instance() or app()
+        _app = QApplication.instance() or app()
         (self.a / "hello.py").write_text("# fixture", encoding="utf-8")
         self.idx.refresh(self.devices, self.progress, self.fake)
         with patch.object(Workspace, "load", return_value=None):

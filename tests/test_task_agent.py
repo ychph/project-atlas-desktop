@@ -1,17 +1,16 @@
 import json
 import os
-import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 from PySide6.QtCore import QSettings
-
 import catalog
 import main
-import task_agent as agent
 from workspace import Workspace
+import task_agent as agent
 
 
 @unittest.skipUnless(os.name == "nt", "Windows local files")
@@ -117,7 +116,7 @@ class AgentTests(unittest.TestCase):
         )
 
     def test_default_general_task_ui(self):
-        _qt = main.QApplication.instance() or main.app()
+        qt = main.QApplication.instance() or main.app()
         key = str(self.src)
         cat = catalog.Catalog(
             roots=[],
@@ -156,7 +155,7 @@ class AgentTests(unittest.TestCase):
             patch.object(w, "task", side_effect=synchronous),
         ):
             w.task_run_btn.click()
-        _qt.processEvents()
+        qt.processEvents()
         self.assertIn("内容相同", w.task_transcript.toPlainText())
         self.assertFalse(w.task_allow.isChecked())
         self.assertFalse(list(self.dst.iterdir()))

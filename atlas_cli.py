@@ -268,7 +268,7 @@ def rpc(msg, cat, cache=None):
         result = {
             "protocolVersion": v if v in versions else versions[0],
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "atlas", "version": "0.9"},
+            "serverInfo": {"name": "atlas", "version": "0.9.0"},
         }
     elif m == "ping":
         result = {}

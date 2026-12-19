@@ -1,5 +1,6 @@
 """Weighted subdivision of directory buckets with drill-down and list fallback."""
 
+import os
 from collections import defaultdict
 from pathlib import Path
 
@@ -20,17 +21,36 @@ PALETTE = [
 ]
 
 
+def _prefix(base):
+    return str(base).rstrip(os.sep) + os.sep
+
+
+def _branch(entry, base, prefix):
+    """First segment and whether it has children, without rebuilding Path per row."""
+    path = entry.path
+    if path.startswith(prefix) and not (os.altsep and os.altsep in path):
+        rest = path[len(prefix) :]
+        name, sep, tail = rest.partition(os.sep)
+        if name and name != "." and (not sep or (tail and not tail.startswith(os.sep))):
+            return name, bool(sep)
+    # Other roots, mixed separators or Windows path casing.
+    try:
+        parts = entry.p.relative_to(base).parts
+        if parts:
+            return parts[0], len(parts) > 1
+    except ValueError:
+        pass
+    return None
+
+
 def buckets(entries, base, by_size, labels=None):
     parts = defaultdict(list)
+    prefix = _prefix(base)
     for e in entries:
         if labels:
             parts[(labels[e.path], True)].append(e)
             continue
-        try:
-            rel = e.p.relative_to(base)
-            key = (rel.parts[0], len(rel.parts) > 1)
-        except ValueError:
-            key = ("其他位置", True)
+        key = _branch(e, base, prefix) or ("其他位置", True)
         parts[key].append(e)
 
     def weight(v):
@@ -78,8 +98,6 @@ def divide(items, rect):
 
 
 def common(entries):
-    import os
-
     try:
         return Path(os.path.commonpath([str(e.p.parent) for e in entries]))
     except ValueError:
@@ -117,11 +135,11 @@ class Blocks(QWidget):
         for name, folder, rows, _ in self.nodes:
             preview = defaultdict(int)
             if folder:
+                folder_base = base / name
+                prefix = _prefix(folder_base)
                 for e in rows:
-                    try:
-                        child = e.p.relative_to(base / name).parts[0]
-                    except (IndexError, ValueError):
-                        child = e.p.parent.name
+                    branch = _branch(e, folder_base, prefix)
+                    child = branch[0] if branch else e.p.parent.name
                     preview[child] += e.n if self.by_size else 1
             self.subs.append(sorted(preview.items(), key=lambda z: -z[1])[:3])
         self.hover = -1
@@ -257,9 +275,13 @@ class Blocks(QWidget):
             self.listing.emit(rows)
             return
         if folder:
+            candidate = base / name
+            prefix = _prefix(candidate)
             destination = (
-                base / name
-                if all(base / name in x.p.parents for x in rows)
+                candidate
+                if all(
+                    x.path.startswith(prefix) or candidate in x.p.parents for x in rows
+                )
                 else common(rows)
             )
             if destination != base and destination.is_absolute():

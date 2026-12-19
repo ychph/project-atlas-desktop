@@ -54,14 +54,14 @@ def fixture_rows():
 class ReviewViewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._qt = QApplication.instance() or app()
+        cls.qt = QApplication.instance() or app()
 
     def test_physical_navigation_dependencies_empty_and_resize(self):
         with TemporaryDirectory() as tmp:
             page = PhysicalPage(Path(tmp) / "not-created.sqlite")
             page.resize(1000, 720)
             page.show()
-            self._qt.processEvents()
+            self.qt.processEvents()
             self.assertFalse(page.start_btn.isEnabled())
             self.assertTrue(page.tree_empty.isVisible())
             self.assertFalse(page.move_form.isVisible())
@@ -94,7 +94,7 @@ class ReviewViewTests(unittest.TestCase):
                 page.filter.setCurrentIndex(1)
                 self.assertEqual(page.tree.topLevelItemCount(), 1)
                 page.resize(595, 880)
-                self._qt.processEvents()
+                self.qt.processEvents()
                 self.assertEqual(page.split.orientation(), Qt.Vertical)
                 self.assertLessEqual(page.minimumSizeHint().width(), 595)
             self.assertFalse(page.store.path.exists())

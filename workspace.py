@@ -15,7 +15,6 @@ class Workspace:
         self.path = archive.STORE / "current.sqlite"
         self.version = None
         self.previous = {}
-        self.last_meta = None
 
     def connect(self, mode):
         if not safe(self.path.parent) or (self.path.exists() and not safe(self.path)):
@@ -39,11 +38,19 @@ class Workspace:
             cat = Catalog.model_validate_json(data)
             rows = dict(db.execute("SELECT path,entry FROM files"))
             cat.items = [Entry.model_validate_json(v) for v in rows.values()]
-            self.last_meta = data
             self.previous, self.version = rows, version
             return cat
 
-    def commit(self, cat, rollback=None):
+    def commit(self, cat, rollback=None, *, operation=None, record_history=True):
+        event_key = event = None
+        if operation is not None:
+            event_key, event = operation
+            if (
+                not isinstance(event_key, str)
+                or len(event_key) > 80
+                or not isinstance(event, dict)
+            ):
+                raise ValueError("无效的事务记录")
         rows = {e.path: e.model_dump_json() for e in cat.items}
         meta = cat.model_dump_json(exclude={"items"}).encode()
         if len(meta) + sum(len(v.encode()) for v in rows.values()) > 96 * 1024**2:
@@ -52,17 +59,6 @@ class Workspace:
         version = uuid.uuid4().hex
         with closing(self.connect("rwc" if self.version is None else "rw")) as db, db:
             db.execute("PRAGMA max_page_count=49152")
-            if (
-                self.version
-                and meta == self.last_meta
-                and not rollback
-                and rows == self.previous
-            ):
-                if db.execute("SELECT version FROM state WHERE id=1").fetchone() != (
-                    self.version,
-                ):
-                    raise ValueError("另一窗口已更新索引，请重开软件")
-                return
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY,version TEXT,data BLOB)"
@@ -77,7 +73,8 @@ class Workspace:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS logical_history(id INTEGER PRIMARY KEY,stamp DEFAULT CURRENT_TIMESTAMP, prior BLOB, current BLOB, state TEXT)"
             )
-            if self.version:
+            history_id = None
+            if self.version and (record_history or rollback is not None):
                 prior = Catalog.model_validate_json(
                     zlib.decompress(
                         db.execute("SELECT data FROM state WHERE id=1").fetchone()[0]
@@ -106,10 +103,10 @@ class Workspace:
                     ):
                         raise ValueError("逻辑版本已变化")
                 elif before != after:
-                    db.execute(
+                    history_id = db.execute(
                         "INSERT INTO logical_history(prior,current,state) VALUES(?,?,'pending')",
                         (before, after),
-                    )
+                    ).lastrowid
             db.executemany(
                 "DELETE FROM files WHERE path=?",
                 ((k,) for k in self.previous.keys() - rows.keys()),
@@ -122,8 +119,43 @@ class Workspace:
                 "INSERT OR REPLACE INTO state VALUES(1,?,?)",
                 (version, zlib.compress(meta, 3)),
             )
+            if event_key is not None:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS batch_events("
+                    "key TEXT PRIMARY KEY, version TEXT NOT NULL, history_id INTEGER, data BLOB NOT NULL)"
+                )
+                db.execute(
+                    "INSERT INTO batch_events VALUES(?,?,?,?)",
+                    (
+                        event_key,
+                        version,
+                        history_id,
+                        zlib.compress(json.dumps(event).encode(), 3),
+                    ),
+                )
         self.previous, self.version = rows, version
-        self.last_meta = meta
+        return history_id
+
+    def peek(self):
+        if not self.path.exists():
+            return None
+        with closing(self.connect("ro")) as db:
+            return db.execute("SELECT version FROM state WHERE id=1").fetchone()[0]
+
+    def event(self, key):
+        if not self.path.exists():
+            return None
+        with closing(self.connect("ro")) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='batch_events'"
+            ).fetchone():
+                return None
+            row = db.execute(
+                "SELECT version,history_id,data FROM batch_events WHERE key=?", (key,)
+            ).fetchone()
+            return (
+                (row[0], row[1], json.loads(zlib.decompress(row[2]))) if row else None
+            )
 
     def history(self):
         if not self.version:
@@ -147,7 +179,38 @@ class Workspace:
                 for i, t, a, b, status in rows
             ]
 
-    def resolve(self, cat, idx, accept):
+    def pending_relations(self):
+        """Only references from undoable logical decisions, never content or notes."""
+        if not self.version:
+            return []
+        with closing(self.connect("ro")) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='logical_history'"
+            ).fetchone():
+                return []
+            rs = db.execute(
+                "SELECT prior,current FROM logical_history WHERE state='pending' ORDER BY id LIMIT 2001"
+            ).fetchall()
+        if len(rs) > 2000:
+            raise ValueError("待复核索引记录过多，请确认基线后重试")
+        out = []
+        for row in rs:
+            for raw in row:
+                v = json.loads(zlib.decompress(raw))
+                out.append(
+                    [
+                        *v["folders"],
+                        *v["parents"],
+                        *v["parents"].values(),
+                        *v["links"],
+                        *v["links"].values(),
+                        *v["relations"],
+                        *(x for refs in v["relations"].values() for x in refs),
+                    ]
+                )
+        return out
+
+    def resolve(self, cat, idx, accept, *, operation=None):
         row = next((r for r in self.history() if r[-1] == "pending"), None)
         if not row or row[0] != idx:
             raise ValueError("当前没有匹配的回退点")
@@ -164,5 +227,5 @@ class Workspace:
                 )
             return cat
         restored = cat.model_copy(update=row[2])
-        self.commit(restored, rollback=idx)
+        self.commit(restored, rollback=idx, operation=operation)
         return restored

@@ -33,6 +33,25 @@ class Maps(unittest.TestCase):
         self.assertEqual(ordered(f), [(x, 0), (y, 1), (z, 2)])
         self.assertEqual(len(ordered(forest(f, {x: y}))), 3)
 
+    def test_map_paths_keep_directory_boundaries(self):
+        base = APP / "demo"
+        paths = [
+            base / "one" / "two" / "file.txt",
+            base / "one" / "other.txt",
+            base / "root.md",
+            APP / "demo-other" / "one" / "test.md",
+        ]
+        data = [
+            Entry(path=str(p), group=str(base), n=5, stamp=i, kind="文档")
+            for i, p in enumerate(paths)
+        ]
+        nodes = buckets(data, base, False)
+        self.assertEqual(
+            [(n, folder, len(rows)) for n, folder, rows, _ in nodes],
+            [("one", True, 2), ("root.md", False, 1), ("其他位置", True, 1)],
+        )
+        self.assertEqual(buckets(data[:2], base / "one", True)[0][:2], ("two", True))
+
     def test_area(self):
         data = sample()
         for by_size in (False, True):
