@@ -1,6 +1,16 @@
 # Project Atlas · 项目图谱 0.9.0
 
-A local-first Windows desktop catalog for projects scattered across folders and devices. Organize a logical tree, compare files, and expose a read-only search interface to coding assistants. Chinese UI. Python 3.12, PySide6, SQLite and LangGraph.
+同一个项目有工作目录、旧版副本和散落的实验文件。**先把它们放进一棵逻辑项目树，再决定是否移动磁盘上的文件。**
+
+Windows project catalog with file maps, reversible organization tasks and read-only MCP search. Chinese UI · Python 3.12 · PySide6 · SQLite · LangGraph
+
+![项目图谱的文件地图，左侧是项目树，右侧是分块地图和对应文件列表](docs/file-map.png)
+
+图中使用模拟的气象站项目。勾选「包含子项目」后，当前目录的 8 个文件和旧版的 2 个文件一起显示。取消勾选即可单独查看当前版本。
+
+- **自己找文件**　从项目树进入文件地图，按名称、路径或摘要缩小范围。
+- **让助手找文件**　先建本地索引，再用只读 MCP 搜索和核对路径。桌面窗口可以关闭。
+- **整理旧版本**　先复核归属，再单独审核文件操作。调整逻辑层级不会移动原件。
 
 这是 Astra 0.9.0 的公开源码版，沿用 Project Atlas 的应用名称、命令和 Windows 设置。扫描、检索、层级复核和旧版目录的本地检查都可以离线使用。
 
